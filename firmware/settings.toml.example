@@ -26,11 +26,13 @@ NUM_ZERO_CROSSINGS = 1
 AUTO_MODE = "temp_control"
 # Closing Duration, s: a full open->closed stroke at the linear rate (HA entity shares it)
 VENT_CLOSE_TIME = 2700
-# Regulate strategy: trim (linear closer plus a probed trim) or predict (close-only PI)
-TT_REGULATE = "trim"
+# Regulate strategy: adaptive (trend-modulated + bounded guard), trim (linear + probe), or predict (PI)
+TT_REGULATE = "adaptive"
 # TT_TARGET = 300
 # TT_EARLY_POSITION = 0.25
 # TT_MARGIN = 25
+# TT_MAX_LEAD = 60
+# TT_CLIMB_REF = 2.0
 # The other TT_* settings: docs_by_agents/TEMPERATURE_TARGET_MODE.md
 
 # --- Thermal camera and I2C --------------------------------------------------------------------

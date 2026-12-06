@@ -109,6 +109,8 @@ class TemperatureTargetFunction(VentFunctionABC):
         probe_period=None,
         probe_delay=None,
         trim_threshold=None,
+        max_lead=None,
+        climb_ref=None,
         reload_threshold=0.1,
     ):
         def setting(value, name, default):
@@ -122,26 +124,28 @@ class TemperatureTargetFunction(VentFunctionABC):
             time_range=setting(time_range, "VENT_CLOSE_TIME", 3600), time_func=time_func
         )
 
-        # Regulate phase strategy: "trim" follows the linear closer with a bounded trim found by
-        # probing the vent; "predict" closes only once the long-range prediction passes the target.
-        # trim is the default: predict holds the vent wide open while a slow fire climbs below
-        # the target, and the excess air slows the climb (15 Nov 2026: the replacement board got an
-        # older settings.toml without TT_REGULATE, ran predict, and after a back-off in ignition
-        # held the vent wide open for 15 min until it was closed by hand)
-        self.regulate = regulate or os.getenv("TT_REGULATE", "trim")
-        trim_mode = self.regulate == "trim"
+        # Regulate phase strategy:
+        #   "adaptive" (default): trend-modulated baseline + bounded-lead PI overshoot guard,
+        #       with no continuous dither swings.
+        #   "trim": linear closer baseline + short-horizon guard + probed +/- dither trim.
+        #   "predict": close-only velocity-form PI on long-range linear prediction.
+        self.regulate = regulate or os.getenv("TT_REGULATE", "adaptive")
 
-        # target: degC, max pixel of the glass-door thermal frame
+        # target: degC, hotspot temperature of the glass-door thermal frame
         self.target = setting(target, "TT_TARGET", 300)
         # Proportional gain: vent fraction per degC of predicted error
         self.kp = setting(kp, "TT_KP", 0.01)
         # Integral gain: vent fraction per degC of predicted error per minute
         self.ki = setting(ki, "TT_KI", 0.006)
         # Prediction horizon (s): roughly the dead time plus a fraction of the lag
-        # In trim mode only a guard against overshoot: a short look ahead, so a fast climb doesn't
-        # look like an overshoot minutes early (18 Oct 2026: 450 s closed the vent at full speed
-        # just before the peak)
-        self.horizon = setting(horizon, "TT_HORIZON", 120 if trim_mode else 450)
+        default_horizon = (
+            120 if self.regulate == "trim" else (180 if self.regulate == "adaptive" else 450)
+        )
+        self.horizon = setting(horizon, "TT_HORIZON", default_horizon)
+        # Adaptive mode: cap the slope lead (degC) so a steep mid-burn inflection point does not
+        # extrapolate into a false overshoot, and set the rise rate (C/min) for full linear closing
+        self.max_lead = setting(max_lead, "TT_MAX_LEAD", 60)
+        self.climb_ref = setting(climb_ref, "TT_CLIMB_REF", 2.0)
         # Exponential smoothing time constant (s) applied to raw temperature samples
         self.filter_time = setting(filter_time, "TT_FILTER_TIME", 60)
         # Window (s) for the least-squares slope used for prediction (fast)
@@ -472,13 +476,17 @@ class TemperatureTargetFunction(VentFunctionABC):
         alpha = dt / (self.filter_time + dt) if dt > 0 else 1.0
         self.filtered_temp += alpha * (temperature - self.filtered_temp)
 
+        # Store filtered samples in history so OLS slopes remain robust to sensor noise
         self.history.append((now, self.filtered_temp))
         keep = max(self.slope_window, self.trend_window)
         while self.history and now - self.history[0][0] > keep:
             self.history.pop(0)
         self.slope = self._least_squares_slope(now - self.slope_window)
         self.trend = self._least_squares_slope(now - self.trend_window)
-        self.predicted_temp = self.filtered_temp + self.horizon * self.slope
+        lead = self.horizon * self.slope
+        if self.regulate == "adaptive":
+            lead = max(-self.max_lead, min(lead, self.max_lead))
+        self.predicted_temp = self.filtered_temp + lead
         return True
 
     def _least_squares_slope(self, since):
@@ -602,6 +610,10 @@ class TemperatureTargetFunction(VentFunctionABC):
                 self._set_phase(PHASE_STALLED, elapsed, "logs haven't caught")
             return
 
+        if self.phase == PHASE_REGULATE and self.regulate == "adaptive":
+            self._regulate_adaptive(now, dt, elapsed, temp, trend_per_min, below, falling, error)
+            return
+
         if self.phase == PHASE_REGULATE and self.regulate == "trim":
             self._regulate_trim(now, dt, elapsed, temp, below, falling, error)
             return
@@ -678,6 +690,63 @@ class TemperatureTargetFunction(VentFunctionABC):
                 self._log_close(now, self.position)
             self.position = min(1.0, self.position + dt / self.time_range)
 
+    def _regulate_adaptive(self, now, dt, elapsed, temp, trend_per_min, below, falling, error):
+        """Trend-modulated closing rate with a bounded-lead integral overshoot guard (no dither):
+          baseline  below target, scales the linear closer rate with the fire's rise rate: holds
+                    when flat/falling, tapers 0.25x..0.75x for slow-to-moderate climbs so weak
+                    fires aren't choked and slow climbers never stall wide open, and closes at
+                    full linear rate near target or when climbing briskly below 200C (excess-air
+                    regime). Near/above target closes at 1.0x unless falling.
+          guard     when the bounded prediction (T + clip(horizon * slope, +/-max_lead)) exceeds
+                    target, closes faster via integral action (no proportional noise ratcheting),
+                    up to max_close_rate.
+        Back-off uses the same deliberate-close rule as trim mode."""
+        base_rate = 1.0 / self.time_range if self.time_range > 0 else 0.0
+        if below:
+            if trend_per_min <= 0.0:
+                rate_factor = 0.0
+            elif trend_per_min < self.climb_ref:
+                rate_factor = 0.25 + 0.5 * (trend_per_min / self.climb_ref)
+            elif temp < 200.0 and self.position < 0.4:
+                # Below 200C from mostly open, excess air cools the flame: close at full linear rate
+                rate_factor = 1.0
+            else:
+                rate_factor = 0.75
+        else:
+            rate_factor = 1.0 if trend_per_min >= -self.plateau_slope else 0.0
+
+        base_step = rate_factor * base_rate * dt
+        max_step = self.max_close_rate * dt / 60
+
+        guard_step = 0.0
+        if error > 0 and self.position < 1.0:
+            # Integral-only guard: symmetric to zero-mean noise (no proportional ratcheting)
+            guard_step = min(max_step, self.ki * error * dt / 60)
+
+        step = min(max_step, max(base_step, guard_step))
+        if step > 0 and self.position < 1.0:
+            # Count a guard step as a deliberate close only when it meaningfully accelerates
+            # beyond the routine linear closer rate (avoids false back-offs from tiny nudges)
+            deliberate = guard_step > max(base_step, base_rate * dt) * 1.5
+            if deliberate:
+                self.big_close_time = now
+            if deliberate or not self.peaked_near_target:
+                if not self.close_log or now - self.close_log[-1][0] >= 10:
+                    self._log_close(now, self.position)
+            self.position = min(1.0, self.position + step)
+            self.pi_position = self.position
+
+        if self._confirmed(below and falling, dt):
+            recent_big_close = (
+                self.big_close_time is not None and now - self.big_close_time <= self.stall_window
+            )
+            if recent_big_close or (self.close_log and not self.peaked_near_target):
+                self._back_off(now, elapsed)
+            elif self.peaked_near_target:
+                self._set_phase(PHASE_COALS, elapsed, "coal stage")
+            else:
+                self._set_phase(PHASE_STALLED, elapsed, "fire peaked below target")
+
     def _regulate_trim(self, now, dt, elapsed, temp, below, falling, error):
         """Regulate by the linear closer with a bounded trim:
           baseline  closes at the linear closer rate (time_range per full stroke), from where the
@@ -686,10 +755,10 @@ class TemperatureTargetFunction(VentFunctionABC):
           guard     a short prediction over the target closes faster, up to max_close_rate
           trim      while climbing below the target, the vent alternates +/- the dither around
                     baseline + trim every probe_period. Each period's rise rate (after the
-                    response delay) and mean commanded position give, from second differences
-                    of three periods, the effect of closing on the rise rate with any steady
-                    drift of either cancelled; the trim moves dither toward the faster climb,
-                    within +/- trim_band.
+                    response delay) and mean position give, from second differences of three
+                    periods, the effect of closing on the rise rate with any steady drift of
+                    either cancelled; the trim moves dither toward the faster climb, within
+                    +/- trim_band.
         The dither grows with the baseline's closing per period, so each switch still moves the
         vent back past the actuator deadband (on 18 Oct 2026 a fixed +/-0.05 at a 30 min Closing
         Duration never re-opened the vent, and the trim followed noise).

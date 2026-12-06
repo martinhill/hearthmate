@@ -29,11 +29,11 @@ def trace(points):
     return temp
 
 
-def run(points, minutes, manual=()):
+def run(points, minutes, manual=(), regulate="trim"):
     """Feed the trace; manual is [(minute, position)] hand moves. Returns the controller and the
     (minute, phase) transitions"""
     clock = Clock()
-    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="trim")
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate=regulate)
     ctl.start(0.0)
     temp, moves, phases = trace(points), list(manual), []
     while clock.t < minutes * 60:
@@ -64,14 +64,17 @@ CASES = [
 
 def main():
     failed = 0
-    for name, points, minutes, manual, phase, rescues in CASES:
-        ctl, phases = run(points, minutes, manual)
-        ok = ctl.rescues >= rescues if rescues else ctl.rescues == 0
-        ok = ok and (phase is None or ctl.phase == phase)
-        failed += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} {name}: rescues={ctl.rescues} "
-              + " ".join(f"{m}:{p}" for m, p in phases))
-    print(f"{len(CASES) - failed}/{len(CASES)} checks passed")
+    total = 0
+    for regulate in ("trim", "adaptive"):
+        for name, points, minutes, manual, phase, rescues in CASES:
+            ctl, phases = run(points, minutes, manual, regulate=regulate)
+            ok = ctl.rescues >= rescues if rescues else ctl.rescues == 0
+            ok = ok and (phase is None or ctl.phase == phase)
+            failed += not ok
+            total += 1
+            print(f"{'ok  ' if ok else 'FAIL'} [{regulate:8s}] {name}: rescues={ctl.rescues} "
+                  + " ".join(f"{m}:{p}" for m, p in phases))
+    print(f"{total - failed}/{total} checks passed")
     sys.exit(1 if failed else 0)
 
 

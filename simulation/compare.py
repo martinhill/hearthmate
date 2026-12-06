@@ -19,6 +19,7 @@ STRATEGIES = {
     "linear": ("linear", None),
     "predict": ("temp", {"regulate": "predict"}),
     "trim": ("temp", {"regulate": "trim"}),
+    "adaptive": ("temp", {"regulate": "adaptive"}),
 }
 KEYS = ["mean_air", "at_target_min", "over_min", "starved_min", "close_min", "peak", "stalled",
         "coals", "rescues"]
