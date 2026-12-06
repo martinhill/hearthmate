@@ -102,10 +102,12 @@ class IdleState(State):
     the state machine will transition to the AUTO_MODE state (timed_close or temp_control).
     """
 
-    def __init__(self, sensitivity=0.001):
+    def __init__(self, sensitivity=0.001, closed_threshold=0.95, open_threshold=0.05):
         super().__init__("idle")
         self.detected_fully_closed = False
         self.sensitivity = sensitivity
+        self.closed_threshold = closed_threshold
+        self.open_threshold = open_threshold
 
     def enter(self, machine):
         hardware = machine.data["hardware"]
@@ -137,12 +139,12 @@ class IdleState(State):
         vent.update_from_hardware(hardware.read_raw_angle())
         vent_position = vent.get_position()
         self.last_position = vent_position
-        if vent_position > 0.99 and not self.detected_fully_closed:
+        if vent_position > self.closed_threshold and not self.detected_fully_closed:
             # first detection of vent closed
             self.detected_fully_closed = True
             hardware.set_pixel_color((0x8F, 0x8F, 0))  # yellow
             logger.info("Detected vent closed")
-        elif vent_position < 0.01 and self.detected_fully_closed:
+        elif vent_position < self.open_threshold and self.detected_fully_closed:
             # detected vent fully open after closed position - transition
             logger.info("Detected vent open - engaging %s", AUTO_MODE)
             machine.set_state(AUTO_MODE)

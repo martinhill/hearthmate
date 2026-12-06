@@ -1,58 +1,148 @@
-import os
 try:
     import adafruit_logging as logging
 except ImportError:
     import logging
+
 from state_machine import State
-import time
 
 logger = logging.getLogger(__name__)
 
+
+class StepMover:
+    """Chunked, stall-protected closed-loop stepper positioning helper.
+
+    Shared by MoveVentState and VentCloser's Closing state so every move:
+      - executes in bounded chunks (keeping MQTT responsive and encoder tracking current),
+      - applies overshoot only on the final chunk to counter friction/springback without
+        oscillating, and
+      - detects mechanical stalls via encoder progress rather than hammering the motor.
+    """
+
+    def __init__(
+        self,
+        min_steps=2,
+        overshoot=1,
+        move_chunk=15,
+        max_updates=3,
+        max_stalls=2,
+        max_chunks=25,
+    ):
+        self.min_steps = min_steps
+        self.overshoot = overshoot
+        self.move_chunk = move_chunk
+        self.max_updates = max_updates
+        self.max_stalls = max_stalls
+        self.max_chunks = max_chunks
+        self.reset()
+
+    def reset(self):
+        self.update_counter = self.max_updates
+        self.stall_count = 0
+        self.chunk_count = 0
+
+    def step_toward(self, hardware, vent, target_position):
+        """Advance one chunk toward target_position.
+
+        Returns True when the move is finished (target reached, stalled, or limit hit),
+        False if more chunks are needed.
+        """
+        vent.update_from_hardware(hardware.read_raw_angle())
+        steps, direction, _, _ = vent.move_to_position(target_position)
+
+        if steps <= self.min_steps or self.update_counter <= 0:
+            return True
+        if self.chunk_count >= self.max_chunks:
+            logger.warning(
+                "StepMover: max chunks (%d) reached at %.3f (target %.3f)",
+                self.max_chunks,
+                vent.get_position(),
+                target_position,
+            )
+            return True
+
+        is_final_chunk = steps <= self.move_chunk
+        chunk = steps + self.overshoot if is_final_chunk else self.move_chunk
+        if direction == vent.DIR_OPEN:
+            logger.debug(
+                "StepMover: opening %d steps (rem=%d, counter=%d)",
+                chunk,
+                steps,
+                self.update_counter,
+            )
+            hardware.open_vent(chunk)
+        elif direction == vent.DIR_CLOSE:
+            logger.debug(
+                "StepMover: closing %d steps (rem=%d, counter=%d)",
+                chunk,
+                steps,
+                self.update_counter,
+            )
+            hardware.close_vent(chunk)
+
+        self.chunk_count += 1
+        if is_final_chunk:
+            self.update_counter -= 1
+
+        # Re-read encoder to verify physical progress (detect mechanical jam or slip)
+        vent.update_from_hardware(hardware.read_raw_angle())
+        new_steps, new_direction, _, _ = vent.move_to_position(target_position)
+        if new_steps <= self.min_steps:
+            return True
+
+        progress = (steps - new_steps) if new_direction == direction else (steps + new_steps)
+        min_expected = max(1, chunk // 4)
+        if progress < min_expected:
+            self.stall_count += 1
+            logger.warning(
+                "StepMover: low progress (%d/%d steps, stall %d/%d) at %.3f -> %.3f",
+                progress,
+                chunk,
+                self.stall_count,
+                self.max_stalls,
+                vent.get_position(),
+                target_position,
+            )
+            if self.stall_count >= self.max_stalls:
+                logger.error(
+                    "StepMover: motor stalled at %.3f (target %.3f); aborting move",
+                    vent.get_position(),
+                    target_position,
+                )
+                return True
+        else:
+            self.stall_count = 0
+
+        return self.update_counter <= 0
+
+
 class MoveVentState(State):
-    def __init__(self, min_steps = 3, overshoot = 2, max_updates=3):
+    def __init__(self, min_steps=2, overshoot=1, max_updates=3, move_chunk=15):
         super().__init__("move_vent")
         self.target_position = None
-        self.move_chunk = 15 # Move in chunks to not block the loop too long
-        self.min_steps = min_steps
-        self.overshoot = overshoot # extra steps to counter mechanical friction and compliance
-        self.max_updates = max_updates
+        self.mover = StepMover(
+            min_steps=min_steps,
+            overshoot=overshoot,
+            move_chunk=move_chunk,
+            max_updates=max_updates,
+        )
 
     def handle_move_request(self, machine, target_position):
-        # If we are already moving, just update the target
+        # If we are already moving, update the target and reset progress limits
         self.target_position = target_position
+        self.mover.reset()
         logger.info("MoveVentState: target updated to %.3f", self.target_position)
         return True
 
     def enter(self, machine):
         self.target_position = machine.data.get("target_position")
+        self.mover.reset()
         logger.info("Moving to %.3f", self.target_position)
-        self.update_counter = self.max_updates
 
     def update(self, machine):
         machine.mqtt_loop()
         hardware = machine.data["hardware"]
         vent = machine.data["vent"]
 
-        # Update current position from hardware
-        vent.update_from_hardware(hardware.read_raw_angle())
-
-        # Calculate moves
-        steps, direction, _, _ = vent.move_to_position(self.target_position)
-
-        if steps > self.min_steps and self.update_counter > 0:
-            # Move a small amount to avoid blocking main loop too long
-            chunk = min(steps, self.move_chunk) + self.overshoot
-            if direction == vent.DIR_OPEN: # Open (FORWARD)
-                logger.debug("MoveVentState: opening %d steps, counter=%d", steps, self.update_counter)
-                hardware.open_vent(chunk)
-            elif direction == vent.DIR_CLOSE: # Close (BACKWARD)
-                logger.debug("MoveVentState: closing %d steps, counter=%d", steps, self.update_counter)
-                hardware.close_vent(chunk)
-
-            # Limit the number of minor adjustment updates
-            if steps < self.move_chunk:
-                self.update_counter -= 1
-        else:
-            # Target reached
+        if self.mover.step_toward(hardware, vent, self.target_position):
             logger.info("Target reached, popping state")
             machine.pop_state()

@@ -6,6 +6,7 @@ except ImportError:
     import logging
 
 from state_machine import State, StateMachine
+from vent_mover import StepMover
 
 logger = logging.getLogger(__name__)
 
@@ -85,23 +86,22 @@ class VentFunctionABC():
 
 
 class LinearVentFunction(VentFunctionABC):
-    """Just a simple straight line.
-    """
+    """Closes at a constant rate of 1.0 / time_range (a full stroke takes time_range seconds)."""
 
     def inverse(self, position):
-        pct_moved = (position - self.start_position) / (1.0 - self.start_position)
-        return int(self.time_range * pct_moved)
+        return (position - self.start_position) * self.time_range
 
     def get_position(self):
-        pct_time = self.get_adjusted_time() / self.time_range
-        target_pos = self.start_position + (1.0 - self.start_position) * pct_time
+        if self.time_range <= 0:
+            return 1.0
+        target_pos = self.start_position + self.get_adjusted_time() / self.time_range
         target_pos = max(0.0, min(target_pos, 1.0))
         return target_pos
 
 
 class Monitoring(State):
 
-    def __init__(self, min_steps = 8, override_sensitivity = 0.01):
+    def __init__(self, min_steps=5, override_sensitivity=0.01):
         super().__init__("monitoring")
         self.min_steps = min_steps
         self.override_sensitivity = override_sensitivity
@@ -170,6 +170,7 @@ class Override(State):
     def update(self, machine):
         hardware = machine.data["hardware"]
         vent = machine.data["vent"]
+        machine.mqtt_loop()
 
         # Override detection
         vent.update_from_hardware(hardware.read_raw_angle())
@@ -197,54 +198,56 @@ class Override(State):
 
 
 class Closing(State):
-    """Close the air vent by the amount needed.
-    """
+    """Move the air vent to the function's target position using chunked, stall-protected steps."""
 
-    def __init__(self, min_steps = 5, overshoot = 0, closed_threshold = 0.999):
+    def __init__(self, min_steps=2, overshoot=1, closed_threshold=0.999, move_chunk=15):
         super().__init__("closing")
-        self.min_steps = min_steps
-        self.overshoot = overshoot # extra steps to counter mechanical friction and compliance
         self.closed_threshold = closed_threshold
+        self.mover = StepMover(
+            min_steps=min_steps,
+            overshoot=overshoot,
+            move_chunk=move_chunk,
+        )
 
     def enter(self, machine):
         hardware = machine.data["hardware"]
         hardware.set_pixel_red()
         func = machine.data["function"]
         self.ideal_position = func.get_position()
+        self.mover.reset()
         logger.info("Closing to position %.3f", self.ideal_position)
 
     def update(self, machine):
+        machine.mqtt_loop()
         hardware = machine.data["hardware"]
         vent = machine.data["vent"]
+        self.ideal_position = machine.data["function"].get_position()
         if self.ideal_position < self.closed_threshold:
-            vent.update_from_hardware(hardware.read_raw_angle())
-            steps, direction, encoder, revs = vent.move_to_position(self.ideal_position)
-            logger.debug("ideal_position=%.3f, steps=%d, direction=%d", self.ideal_position, steps, direction)
-            if steps > self.min_steps:
-                if direction == vent.DIR_OPEN:
-                    hardware.open_vent(steps + self.overshoot)
-                elif direction == vent.DIR_CLOSE:
-                    hardware.close_vent(steps + self.overshoot)
-            else:
+            if self.mover.step_toward(hardware, vent, self.ideal_position):
                 machine.set_state("monitoring")
         else:
             machine.set_state("closed")
 
+    def handle_move_request(self, machine, target_position):
+        "Allow manual move requests while closing"
+        return True
+
 
 class Closed(State):
-    """Final state reached after air vent is fully closed. On entry slams vent closed,
+    """Final state reached after air vent is fully closed. On entry seats the vent closed,
     then waits until the air vent is moved to full open and resets function.
     """
 
     def __init__(
-        self, open_position_threshold = 0.1, extra_steps = 2, sensitivity = 0.001,
-        reopen_threshold = 0.98,
+        self, open_position_threshold=0.1, extra_steps=2, sensitivity=0.001,
+        reopen_threshold=0.98, move_chunk=15,
     ):
         super().__init__("closed")
         self.open_position_threshold = open_position_threshold
         self.reopen_threshold = reopen_threshold
         self.extra_steps = extra_steps
         self.sensitivity = sensitivity
+        self.move_chunk = move_chunk
 
     def enter(self, machine):
         hardware = machine.data["hardware"]
@@ -252,11 +255,17 @@ class Closed(State):
         hardware.set_pixel_white(64)
         machine.mqtt_loop()
         vent.update_from_hardware(hardware.read_raw_angle())
-        steps, direction, encoder, revs = vent.move_to_position(1.0)
-        # brute force
-        hardware.close_vent(steps + self.extra_steps)
-        time.sleep(0.1)
-        vent.update_from_hardware(hardware.read_raw_angle())
+        steps, direction, _, _ = vent.move_to_position(1.0)
+        # Only drive further closed when not already at or past the closed stop
+        if direction == vent.DIR_CLOSE and (steps > 0 or vent.get_position() < 1.0):
+            remaining = steps + self.extra_steps
+            while remaining > 0:
+                chunk = min(remaining, self.move_chunk)
+                hardware.close_vent(chunk)
+                vent.update_from_hardware(hardware.read_raw_angle())
+                remaining -= chunk
+            time.sleep(0.1)
+            vent.update_from_hardware(hardware.read_raw_angle())
         self.last_position = vent.get_position()
         machine.data["vent_closed"] = True
         logger.info("Closed")
@@ -265,25 +274,25 @@ class Closed(State):
         hardware = machine.data["hardware"]
         vent = machine.data["vent"]
 
-        # Always check MQTT --when vent position is stable--
-        # if abs(vent_position - self.last_position) < self.sensitivity:
         machine.mqtt_loop()
 
         vent.update_from_hardware(hardware.read_raw_angle())
         vent_position = vent.get_position()
-        if vent_position < self.last_position - 0.01:
-            # Vent is moving open
-            machine.set_state("override")
         if vent_position < self.open_position_threshold:
             func = machine.data["function"]
             func.start(vent_position)
+            machine.data["vent_closed"] = False
             machine.set_state("monitoring")
-        elif machine.current_state == "closed":
+        elif vent_position < self.last_position - 0.01:
+            # Vent is moving open
+            machine.set_state("override")
+        else:
             # The function may ask for the vent to open again, e.g. a temp_control back-off when
             # the fire sags after closing. The Closing state moves in either direction.
             ideal_position = machine.data["function"].get_position()
             if ideal_position < self.reopen_threshold:
                 logger.info("Closed: function requests position %.3f", ideal_position)
+                machine.data["vent_closed"] = False
                 machine.set_state("closing")
 
     def handle_move_request(self, machine, target_position):
@@ -291,8 +300,14 @@ class Closed(State):
         return True
 
     def resume(self, machine):
-        "Do nothing..."
-        pass
+        "Sync last_position after a manual HA move so we don't trigger a spurious override"
+        hardware = machine.data["hardware"]
+        vent = machine.data["vent"]
+        vent.update_from_hardware(hardware.read_raw_angle())
+        self.last_position = vent.get_position()
+        if self.last_position < self.reopen_threshold:
+            machine.data["vent_closed"] = False
+            machine.set_state("monitoring")
 
 
 class VentCloser(State):
