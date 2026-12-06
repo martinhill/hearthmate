@@ -1,9 +1,9 @@
 import os
 
 # Constants for the AS5600 encoder
-ENCODER_MAX_VALUE = 4096 # 12-bit encoder
-ENCODER_HALF_MAX_VALUE = ENCODER_MAX_VALUE / 2
-ENCODER_QUADRANT_SIZE = ENCODER_HALF_MAX_VALUE / 4
+ENCODER_MAX_VALUE = 4096  # 12-bit encoder
+ENCODER_HALF_MAX_VALUE = ENCODER_MAX_VALUE // 2
+ENCODER_QUADRANT_SIZE = ENCODER_MAX_VALUE // 4
 ENCODER_FIRST_QUADRANT_START = 0
 ENCODER_FIRST_QUADRANT_END = ENCODER_QUADRANT_SIZE
 ENCODER_SECOND_QUADRANT_START = ENCODER_QUADRANT_SIZE
@@ -50,20 +50,42 @@ class Vent:
 
     def __init__(self, open_position=None, closed_position=None, num_zero_crossings=0):
         self.open_position = open_position
-        self.closed_position = closed_position + ENCODER_MAX_VALUE * num_zero_crossings
+        self.closed_position = (
+            None
+            if closed_position is None
+            else closed_position + ENCODER_MAX_VALUE * num_zero_crossings
+        )
         self.num_zero_crossings = num_zero_crossings
         self.current_revolution = 0  # Initialize to 0 instead of None
         self.last_angle = None  # Initialize in __init__ instead of class-level
 
     def update_from_hardware(self, current_angle):
         """
-        Update the current state (current_revolution and last_angle) from the encoder raw angle position.
-        This method should be called frequently enough to track the position, as jumps in position greater
-        than 1/4 revolution can result in missed revolution (zero-crossing) detection.
+        Update the current state (current_revolution and last_angle) from the encoder raw angle.
+
+        When the calibrated travel is less than one full encoder revolution (4096 counts), the
+        revolution is globally unambiguous and is chosen by proximity to the travel midpoint, so
+        arbitrarily fast moves or boot states never miss a zero crossing.
+
+        For multi-turn travel (>= 4096 counts), shortest-path unwrapping handles jumps up to
+        half a revolution (2048 counts / 180 deg) between consecutive reads.
         """
-        # Initialize last_angle on first call, choosing the revolution that puts the position in
-        # range: at boot (e.g. after a soft reboot mid-burn) a vent past the zero crossing would
-        # otherwise read far below 0.0 until the next update
+        if self.open_position is not None and self.closed_position is not None:
+            travel = self.closed_position - self.open_position
+            if 0 < travel < ENCODER_MAX_VALUE:
+                midpoint = (self.open_position + self.closed_position) / 2.0
+                best_rev = 0
+                best_dist = abs(current_angle - midpoint)
+                for rev in range(1, self.num_zero_crossings + 1):
+                    dist = abs(current_angle + rev * ENCODER_MAX_VALUE - midpoint)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_rev = rev
+                self.current_revolution = best_rev
+                self.last_angle = current_angle
+                return
+
+        # Multi-turn (or uncalibrated) tracking
         if self.last_angle is None:
             self.last_angle = current_angle
             while (
@@ -72,26 +94,27 @@ class Vent:
             ):
                 self.current_revolution += 1
             return
-            
-        # Check if the encoder raw angle position has crossed 0
-        if current_angle < ENCODER_FIRST_QUADRANT_END and self.last_angle > ENCODER_FOURTH_QUADRANT_START:
-            # Crossing from fourth quadrant to first quadrant (counterclockwise)
+
+        # Shortest-path zero-crossing detection (handles jumps up to half a revolution)
+        delta = current_angle - self.last_angle
+        if delta < -ENCODER_HALF_MAX_VALUE:
+            # Crossed 0 counterclockwise (e.g. 4095 -> 0, closing)
             self.current_revolution += 1
-        elif current_angle > ENCODER_FOURTH_QUADRANT_START and self.last_angle < ENCODER_FIRST_QUADRANT_END:
-            # Crossing from first quadrant to fourth quadrant (clockwise)
+        elif delta > ENCODER_HALF_MAX_VALUE:
+            # Crossed 0 clockwise (e.g. 0 -> 4095, opening)
             self.current_revolution -= 1
 
         # Bounds check
         self.current_revolution = max(0, min(self.current_revolution, self.num_zero_crossings))
 
-        # Sanity check in case incorrect current_revolution value results in invalid position calculation.
-        # This could happen if update_from_hardware is not called often enough while the vent control moves
-        # more than 1/4 revolution.
-        position_sanity_check = self.get_position(current_angle)
-        if position_sanity_check < -0.05 and self.current_revolution < 1:
-            self.current_revolution = 1
-        elif position_sanity_check > 1.05 and self.current_revolution < self.num_zero_crossings:
-            self.current_revolution = 0
+        # Sanity check in case a jump larger than half a revolution caused a missed crossing
+        while (
+            self.current_revolution < self.num_zero_crossings
+            and self.get_position(current_angle) < -0.05
+        ):
+            self.current_revolution += 1
+        while self.current_revolution > 0 and self.get_position(current_angle) > 1.05:
+            self.current_revolution -= 1
         self.last_angle = current_angle
 
     def get_position(self, current_angle=None):

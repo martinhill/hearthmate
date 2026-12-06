@@ -17,6 +17,7 @@ logger.setLevel(logging.INFO)
 # Constants for encoder calculations
 ENCODER_MAX_VALUE = 4096
 DEGREES_PER_ENCODER_UNIT = 360.0 / ENCODER_MAX_VALUE
+MOTOR_STEPS_PER_REVOLUTION = int(os.getenv("MOTOR_STEPS_PER_REVOLUTION", 200))
 
 # I2C clock in Hz for the encoder, the motor FeatherWing and the camera; 0 keeps board.I2C()
 # (100 kHz). The MLX90640 reads its EEPROM at init, which must not exceed 400 kHz.
@@ -107,6 +108,11 @@ class Hardware:
         self.motor = self.kit.stepper1
 
         self.as5600 = I2CDevice(self.i2c, 0x36)
+        # Pre-allocated I2C buffers for zero-allocation, atomic AS5600 reads
+        self._status_reg = bytes([0x0B])
+        self._status_buf = bytearray(1)
+        self._angle_reg = bytes([0x0C])
+        self._angle_buf = bytearray(2)
         self.pixels = neopixel.NeoPixel(board.NEOPIXEL, 1)
         self.led = digitalio.DigitalInOut(board.LED)
         self.led.direction = digitalio.Direction.OUTPUT
@@ -116,42 +122,38 @@ class Hardware:
         self.position_error = None  # type: ignore # Set later by code.py or state machine
 
     def read_encoder_status(self):
-        status_buf = bytearray(1)
         with self.as5600:
-            self.as5600.write(bytes([0xB]))
-            self.as5600.readinto(status_buf)
-        return status_buf[0]
+            self.as5600.write_then_readinto(self._status_reg, self._status_buf)
+        return self._status_buf[0]
 
     def read_raw_angle(self):
-        raw_angle_low = bytearray(1)
-        raw_angle_high = bytearray(1)
-
+        # Single 2-byte burst read starting at 0x0C (RAW ANGLE high byte) so the AS5600
+        # latches the low byte (0x0D) from the same ADC sample and cannot tear across a carry
         start = time.monotonic()
         with self.as5600:
-            self.as5600.write(bytes([0xD]))
-            self.as5600.readinto(raw_angle_low)
-            self.as5600.write(bytes([0xC]))
-            self.as5600.readinto(raw_angle_high)
+            self.as5600.write_then_readinto(self._angle_reg, self._angle_buf)
 
         duration = time.monotonic() - start
         if duration > 1.0:
             logger.warning("AS5600 encoder read took %.2fs", duration)
 
-        return raw_angle_high[0] << 8 | raw_angle_low[0]
+        return ((self._angle_buf[0] & 0x0F) << 8) | self._angle_buf[1]
 
     def tmp36_temperature_C(self) -> float:
         millivolts = self.tmp36.value * (self.tmp36.reference_voltage * 1000 / 65535)
         return (millivolts - 500) / 10
 
-    def _move(self, direction, steps, settle_delay=0.05):
+    def _move(self, direction, steps, settle_delay=0.05, release=True):
+        if steps <= 0:
+            self.position_error = 0.0
+            return
+
         # Capture starting encoder position
         start_encoder = self.read_raw_angle()
 
         # Calculate expected encoder change
-        # Each motor step is 1.8 degrees (200 steps per revolution)
-        # Encoder has 4096 values per 360 degrees
         # BACKWARD direction increases encoder value (counterclockwise)
-        encoder_units_per_step = ENCODER_MAX_VALUE / 200.0
+        encoder_units_per_step = ENCODER_MAX_VALUE / float(MOTOR_STEPS_PER_REVOLUTION)
         expected_encoder_delta = steps * encoder_units_per_step
         if direction == stepper.FORWARD:
             expected_encoder_delta = -expected_encoder_delta
@@ -163,9 +165,12 @@ class Hardware:
             time.sleep(delay)
         # final step
         self.motor.onestep(direction=direction, style=stepper.DOUBLE)
+        # Release before settling so end_encoder and position_error reflect post-release springback
+        if release:
+            self.motor.release()
         time.sleep(settle_delay)
 
-        # Measure actual encoder position after motion
+        # Measure actual encoder position after motion and release settle
         end_encoder = self.read_raw_angle()
 
         # Calculate actual encoder delta (handling wraparound)
@@ -188,13 +193,11 @@ class Hardware:
 
         self.position_error = error_degrees
 
-    def close_vent(self, amount=10, delay=0.05):
-        self._move(stepper.BACKWARD, amount, delay)
-        self.motor.release()
+    def close_vent(self, amount=10, delay=0.05, release=True):
+        self._move(stepper.BACKWARD, amount, delay, release=release)
 
-    def open_vent(self, amount=10, delay=0.05):
-        self._move(stepper.FORWARD, amount, delay)
-        self.motor.release()
+    def open_vent(self, amount=10, delay=0.05, release=True):
+        self._move(stepper.FORWARD, amount, delay, release=release)
 
     def set_pixel_color(self, color):
         self.pixels[0] = color
@@ -245,6 +248,7 @@ class MockStepper:
     def onestep(self, direction=stepper.FORWARD, style=stepper.SINGLE):
         # Call the real motor
         self.real_motor.onestep(direction=direction, style=style)
+        self.parent.last_direction = direction
 
         # Update the simulated angle
         if direction == stepper.BACKWARD:
@@ -303,7 +307,9 @@ class MockHardware(Hardware):
 
     def read_raw_angle(self):
         # Convert current angle to raw encoder value (4096 values for 360 degrees)
-        raw_value = int((self.current_angle % 360) * 4096 / 360) + self.open_position
+        raw_value = (
+            int((self.current_angle % 360) * ENCODER_MAX_VALUE / 360) + self.open_position
+        ) % ENCODER_MAX_VALUE
         return raw_value
 
     def tmp36_temperature_C(self) -> float:

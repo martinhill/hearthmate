@@ -710,7 +710,7 @@ class HomeAssistant:
 
         # Update position_error state to Home Assistant, ignoring values near
         # the vent position extremes
-        if vent_position > 0.1 and vent_position < 99.9:
+        if vent_position > 0.1 and vent_position < 0.9:
             self.update_mqtt_state(
                 "position_error/state",
                 hardware.position_error and f"{hardware.position_error:.2f}" or "None"
