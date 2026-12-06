@@ -40,6 +40,7 @@ I2C_FREQUENCY = 400000
 THERMAL_CAMERA_INTERVAL = 10
 THERMAL_MAX_TEMP_CHANGE = 100
 # THERMAL_SUBPAGE_THRESHOLD = 10.0
+# THERMAL_CONTROL_TOP_K = 5
 # MEASUREMENT_BUFFER_INTERVAL = 15
 
 # --- Stepper motion, s -------------------------------------------------------------------------

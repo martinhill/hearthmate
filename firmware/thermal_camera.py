@@ -275,6 +275,28 @@ class ThermalCamera:
             "median": np.median(npframe),
         }
 
+    def hotspot_temperature(self, frame=None, top_k=5) -> float:
+        """Mean of the top_k hottest pixels in degC.
+
+        More robust to single-pixel noise/outliers (especially above the MLX90640's 300C
+        spec) than a single-pixel max, while scanning in a single pass with O(top_k) memory
+        to avoid allocating a sorted 768-float copy.
+        """
+        data = self.frame if frame is None else frame
+        if top_k <= 1:
+            return float(max(data))
+        top = [-1e9] * top_k
+        floor = -1e9
+        for val in data:
+            if val > floor:
+                min_i = 0
+                for j in range(1, top_k):
+                    if top[j] < top[min_i]:
+                        min_i = j
+                top[min_i] = val
+                floor = min(top)
+        return sum(top) / top_k
+
     def subpage_mismatch(self, frame: np.ndarray[float] = None) -> float:
         """Difference in degC between the mean of the two chess-pattern subpages.
 

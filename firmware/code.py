@@ -52,6 +52,8 @@ MEASUREMENT_BUFFER_INTERVAL: int = int(
 THERMAL_SUBPAGE_THRESHOLD: float = float(
     os.getenv("THERMAL_SUBPAGE_THRESHOLD", 10.0)
 )  # degrees C
+# Number of hottest pixels averaged for temperature control (1 = raw single-pixel max)
+THERMAL_CONTROL_TOP_K: int = int(os.getenv("THERMAL_CONTROL_TOP_K", 5))
 # Former mode names still accepted in MQTT commands and AUTO_MODE
 MODE_ALIASES = {"vent_closer": "timed_close", "close": "timed_close"}
 # Mode engaged automatically when Idle sees the vent closed then opened: timed_close or temp_control
@@ -358,7 +360,8 @@ def do_thermal_camera_stuff(camera_exception_raised):
         # Feed the temperature target controller, skipping chessboard-artifact frames
         mismatch = thermal_camera.subpage_mismatch(np_frame)
         if mismatch < THERMAL_SUBPAGE_THRESHOLD:
-            temp_function.update_temperature(stats["max"])
+            control_temp = thermal_camera.hotspot_temperature(top_k=THERMAL_CONTROL_TOP_K)
+            temp_function.update_temperature(control_temp, actual_position=vent.get_position())
         else:
             logger.warning("Thermal frame subpage mismatch %.1fC - not used for control", mismatch)
 
