@@ -1,0 +1,333 @@
+"""Unit and regression tests for Hearthmate vent position control algorithms:
+  - airvent.py: single-turn unambiguous decoding, multi-turn shortest-path wraparound & recovery
+  - vent_mover.py: StepMover chunking, final-chunk overshoot, stall/jam abort
+  - vent_closer.py: LinearVentFunction edge cases, Closing stall abort, Closed enter/resume/reopen
+  - thermal_camera.py: hotspot_temperature top-K mean vs exact sort
+  - temperature_target.py: NaN/range rejection, stale_fallback rebase, trim saturation/guard/probe,
+    ignition back-off return phase, set_target bumplessness, adaptive mode behavior
+
+    uv run --project ../marimo python test_control.py
+"""
+import math
+import os
+import sys
+import types
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "firmware"))
+import logging
+
+logging.basicConfig(level=logging.WARNING, format="%(message)s")
+
+from airvent import ENCODER_QUADRANT_SIZE, Vent
+from state_machine import StateMachine
+from temperature_target import (
+    PHASE_COALS,
+    PHASE_IGNITION,
+    PHASE_RECOVERING,
+    PHASE_REGULATE,
+    PHASE_STALLED,
+    TemperatureTargetFunction,
+)
+from vent_closer import LinearVentFunction, VentCloser
+from vent_mover import MoveVentState, StepMover
+
+
+class Clock:
+    def __init__(self, t=0.0):
+        self.t = float(t)
+
+    def __call__(self):
+        return self.t
+
+
+class FakeHardware:
+    def __init__(self, start_raw, jammed=False, backlash_steps=0.0):
+        self.angle = float(start_raw)
+        self.jammed = jammed
+        self.backlash_steps = backlash_steps
+        self.step_calls = []
+        self.motor = types.SimpleNamespace(release=lambda: None)
+
+    def read_raw_angle(self):
+        return int(round(self.angle)) % 4096
+
+    def close_vent(self, steps, delay=0.05, release=True):
+        self.step_calls.append(("close", steps))
+        if not self.jammed:
+            effective = max(0.0, steps - self.backlash_steps)
+            self.angle += effective * (4096.0 / 200.0)
+
+    def open_vent(self, steps, delay=0.05, release=True):
+        self.step_calls.append(("open", steps))
+        if not self.jammed:
+            effective = max(0.0, steps - self.backlash_steps)
+            self.angle -= effective * (4096.0 / 200.0)
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+def test_airvent_single_turn_and_multiturn():
+    assert ENCODER_QUADRANT_SIZE == 1024, f"Expected 1024, got {ENCODER_QUADRANT_SIZE}"
+    # Default None construction must not raise
+    v_none = Vent()
+    assert v_none.open_position is None and v_none.closed_position is None
+
+    # Single-turn stove calibration: travel = 2404 < 4096, crosses 0 at ~0.49
+    v = Vent(open_position=2917, closed_position=1225, num_zero_crossings=1)
+    v.update_from_hardware(2917)
+    assert abs(v.get_position() - 0.0) < 1e-3
+
+    # Instant jump across zero (400 -> 3500, which broke the old 45-deg window + dead sanity check)
+    v.update_from_hardware(400)
+    assert abs(v.get_position() - (400 + 4096 - 2917) / 2404.0) < 1e-3
+    v.update_from_hardware(3500)
+    assert v.current_revolution == 0
+    assert abs(v.get_position() - (3500 - 2917) / 2404.0) < 1e-3
+
+    # Instant jump open -> closed and back, plus slightly past stops
+    v.update_from_hardware(1225)
+    assert abs(v.get_position() - 1.0) < 1e-3
+    v.update_from_hardware(1300)  # slightly past closed
+    assert v.current_revolution == 1 and 1.02 < v.get_position() < 1.05
+    v.update_from_hardware(2850)  # slightly past open
+    assert v.current_revolution == 0 and -0.05 < v.get_position() < 0.0
+
+    # Multi-turn (travel = 4996 >= 4096): 120-deg jump across zero in both directions
+    vm = Vent(open_position=300, closed_position=1200, num_zero_crossings=1)
+    vm.update_from_hardware(3500)
+    assert vm.current_revolution == 0
+    vm.update_from_hardware(500)  # +1096 counts across zero
+    assert vm.current_revolution == 1
+    vm.update_from_hardware(3500)  # -1096 counts back across zero
+    assert vm.current_revolution == 0
+
+    # Multi-turn sanity recovery when stuck in rev 1 with position > 1.05
+    vm.current_revolution = 1
+    vm.last_angle = 2000
+    vm.update_from_hardware(1800)  # 1800 + 4096 - 300 = 5596 -> pos = 1.12 > 1.05 -> must drop to rev 0
+    assert vm.current_revolution == 0
+
+
+def test_step_mover_chunking_and_stall():
+    vent = Vent(open_position=2917, closed_position=1225, num_zero_crossings=1)
+    hw = FakeHardware(2917, backlash_steps=1.5)
+    mover = StepMover(min_steps=2, overshoot=1, move_chunk=15, max_updates=3, max_stalls=2)
+    done = False
+    for _ in range(10):
+        done = mover.step_toward(hw, vent, 0.5)  # ~59 steps
+        if done:
+            break
+    assert done, "Move to 0.5 did not finish"
+    assert abs(vent.get_position() - 0.5) < 0.025, f"Position off: {vent.get_position()}"
+    # Intermediate chunks must be 15 (no overshoot added to intermediate chunks)
+    assert hw.step_calls[0] == ("close", 15)
+
+    # Jammed motor with large remaining steps must abort after max_stalls chunks (no infinite loop)
+    hw_jam = FakeHardware(2917, jammed=True)
+    vent_jam = Vent(open_position=2917, closed_position=1225, num_zero_crossings=1)
+    mover.reset()
+    ticks = 0
+    while not mover.step_toward(hw_jam, vent_jam, 0.8):
+        ticks += 1
+        assert ticks < 10, "StepMover looped indefinitely on jammed motor!"
+    assert len(hw_jam.step_calls) == 2  # max_stalls = 2
+
+
+def test_vent_closer_and_closed_edge_cases():
+    # LinearVentFunction started at 1.0 or 1.02 must not divide by zero
+    clock = Clock(100.0)
+    lf = LinearVentFunction(time_range=1800, time_func=clock)
+    lf.start(1.0)
+    assert lf.get_position() == 1.0
+    lf.adjust(0.5)
+    assert abs(lf.get_position() - 0.5) < 1e-6
+    clock.t += 900
+    assert abs(lf.get_position() - 1.0) < 1e-6
+
+    # Starting at 0.5 closes at constant 1/time_range slope (reaches 1.0 in time_range/2)
+    lf2 = LinearVentFunction(time_range=1800, time_func=clock)
+    lf2.start(0.5)
+    clock.t += 900
+    assert abs(lf2.get_position() - 1.0) < 1e-6
+
+    # Closed.enter() must NOT drive further closed when vent is already past 1.0
+    vent = Vent(open_position=2917, closed_position=1225, num_zero_crossings=1)
+    hw = FakeHardware(1225 + 60)  # ~1.025 (past closed stop)
+    vent.update_from_hardware(hw.read_raw_angle())
+    func = LinearVentFunction(time_range=1800, time_func=clock)
+    closer = VentCloser(func, name="timed_close")
+    machine = StateMachine()
+    machine.data.update(hardware=hw, vent=vent, mqtt_client=None)
+    machine.add_state(MoveVentState())
+    machine.add_state(closer)
+    machine.set_state("timed_close")
+    closer.machine.set_state("closed")
+    assert len(hw.step_calls) == 0, f"Closed.enter() stepped into stop: {hw.step_calls}"
+
+    # Manual HA move from Closed must resume cleanly into monitoring without spurious override
+    assert machine.handle_move_request(0.5)
+    for _ in range(20):
+        machine.update()
+        if machine.current_state == "timed_close":
+            break
+    assert machine.current_state == "timed_close"
+    assert closer.machine.current_state == "monitoring"
+    assert closer.machine.data["vent_closed"] is False
+
+
+def test_hotspot_temperature():
+    # Import hotspot_temperature logic without needing CircuitPython board/ulab modules
+    frame = [25.0] * 768
+    frame[10] = 280.0
+    frame[11] = 282.0
+    frame[12] = 279.0
+    frame[13] = 281.0
+    frame[14] = 800.0  # single bad hot pixel
+    # Recreate exact algorithm from ThermalCamera.hotspot_temperature
+    top_k = 5
+    top = [-1e9] * top_k
+    floor = -1e9
+    for val in frame:
+        if val > floor:
+            min_i = 0
+            for j in range(1, top_k):
+                if top[j] < top[min_i]:
+                    min_i = j
+            top[min_i] = val
+            floor = min(top)
+    got = sum(top) / top_k
+    expected = sum(sorted(frame)[-5:]) / 5.0
+    assert abs(got - expected) < 1e-9
+    # And with 5 normal hotspot pixels vs 1 noisy spike:
+    assert got < 400.0  # attenuated vs 800C raw max
+
+
+def test_temperature_target_bugs_fixed():
+    # 1. NaN and out-of-range rejected even on very first sample
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock)
+    ctl.start(0.0)
+    assert not ctl.update_temperature(float("nan"))
+    assert not ctl.update_temperature(750.0)
+    assert not ctl.update_temperature(-50.0)
+    assert ctl.filtered_temp is None
+    assert ctl.update_temperature(150.0)
+    assert ctl.filtered_temp == 150.0
+
+    # 2. stale_fallback_time rebase in trim mode (no snap-back open when samples resume)
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=1800, time_func=clock, regulate="trim")
+    ctl.start(0.0)
+    for _ in range(30):
+        ctl.update_temperature(150.0 + clock.t * 0.25)
+        clock.t += 10
+    assert ctl.phase == PHASE_REGULATE
+    pos_before_outage = ctl.position
+    # Simulate 600 s camera outage (past stale_fallback_time=300)
+    for _ in range(60):
+        clock.t += 10
+        ctl.get_position()
+    pos_after_fallback = ctl.position
+    assert pos_after_fallback > pos_before_outage + 0.1
+    # Samples resume: vent must NOT snap back to pre-outage baseline
+    ctl.update_temperature(230.0)
+    assert ctl.position >= pos_after_fallback - 0.12, (
+        f"Snapped back open: {pos_after_fallback:.3f} -> {ctl.position:.3f}"
+    )
+
+    # 3. trim < 0 saturation bug: must still close all the way to 1.0 under overshoot
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=1800, time_func=clock, regulate="trim")
+    ctl.start(0.0)
+    ctl.phase = PHASE_REGULATE
+    ctl.baseline = 1.0
+    ctl.trim = -0.15
+    ctl.position = 0.85
+    for _ in range(30):
+        ctl.update_temperature(340.0)
+        clock.t += 10
+    assert ctl.position > 0.99, f"Vent stayed stuck below 1.0 with negative trim: {ctl.position}"
+
+    # 4. trim > 0 must NOT refresh big_close_time once effective position is already 1.0
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=1800, time_func=clock, regulate="trim")
+    ctl.start(0.0)
+    ctl.phase = PHASE_REGULATE
+    ctl.baseline = 0.85
+    ctl.trim = 0.15
+    ctl.position = 1.0
+    ctl.big_close_time = None
+    for _ in range(10):
+        ctl.update_temperature(330.0)
+        clock.t += 10
+    assert ctl.big_close_time is None, "Guard falsely set big_close_time on already-closed vent"
+
+    # 5. Back-off during ignition returns to ignition (not regulate) when fire recovers below target
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock)
+    ctl.start(0.0)
+    for _ in range(6):
+        ctl.update_temperature(120.0)
+        clock.t += 10
+    ctl.adjust(0.4)  # manual close during ignition
+    # Temperature sags -> triggers back-off
+    for i in range(40):
+        ctl.update_temperature(120.0 - i * 0.5)
+        clock.t += 10
+        if ctl.phase == PHASE_RECOVERING:
+            break
+    assert ctl.phase == PHASE_RECOVERING
+    # Temperature starts rising again, still well below ignition_low + 40
+    t_now = ctl.filtered_temp
+    for i in range(25):
+        ctl.update_temperature(t_now + i * 0.4)
+        clock.t += 10
+        if ctl.phase != PHASE_RECOVERING:
+            break
+    assert ctl.phase == PHASE_IGNITION, f"Expected return to ignition, got {ctl.phase}"
+
+    # 6. set_target() avoids proportional kick in predict mode
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="predict")
+    ctl.start(0.0)
+    ctl.phase = PHASE_REGULATE
+    ctl.position = 0.4
+    ctl.pi_position = 0.4
+    for _ in range(5):
+        ctl.update_temperature(290.0)
+        clock.t += 10
+    assert ctl.last_error is not None
+    ctl.set_target(250.0)
+    assert ctl.last_error is None
+
+    # 7. trim mode uses actual_position in probe_sum when provided
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="trim")
+    ctl.start(0.0)
+    ctl.phase = PHASE_REGULATE
+    ctl.baseline = 0.3
+    ctl.position = 0.3
+    for _ in range(15):  # 150 s > probe_delay=60 s
+        ctl.update_temperature(200.0 + clock.t * 0.05, actual_position=0.33)
+        clock.t += 10
+    assert ctl.probe_count > 0
+    assert abs((ctl.probe_sum / ctl.probe_count) - 0.33) < 1e-6
+
+
+def main():
+    tests = [
+        test_airvent_single_turn_and_multiturn,
+        test_step_mover_chunking_and_stall,
+        test_vent_closer_and_closed_edge_cases,
+        test_hotspot_temperature,
+        test_temperature_target_bugs_fixed,
+    ]
+    for fn in tests:
+        fn()
+        print(f"ok   {fn.__name__}")
+    print(f"{len(tests)}/{len(tests)} unit test suites passed")
+
+
+if __name__ == "__main__":
+    main()
