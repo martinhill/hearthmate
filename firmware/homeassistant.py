@@ -507,7 +507,11 @@ class HomeAssistant:
     def set_target_temperature(self, message):
         try:
             function = self.get_temp_function()
-            function.target = max(150.0, min(float(message), 400.0))
+            target = max(150.0, min(float(message), 400.0))
+            if hasattr(function, "set_target"):
+                function.set_target(target)
+            else:
+                function.target = target
             logger.info("Set target temperature to %.0fC", function.target)
         except Exception as e:
             logger.error("set_target_temperature: %s", e)

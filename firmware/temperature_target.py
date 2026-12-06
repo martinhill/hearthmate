@@ -19,8 +19,11 @@ PHASE_COALS = "coals"
 
 # Longest time step (s) one control update may act on
 MAX_CONTROL_DT = 30
-# Smallest vent move the actuator makes (Monitoring.min_steps = 8 motor steps), vent fraction
-ACTUATOR_DEADBAND = 0.07
+# Smallest vent move the actuator makes (Monitoring.min_steps = 5 motor steps), vent fraction
+ACTUATOR_DEADBAND = 0.045
+# Physical sanity bounds (degC) to reject corrupted MLX90640 frames (e.g. > 600C or NaN)
+MIN_VALID_TEMP = -20.0
+MAX_VALID_TEMP = 550.0
 
 
 class TemperatureTargetFunction(VentFunctionABC):
@@ -239,9 +242,11 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.rescue_time = None
         self.ignition_low = None
         self.stall_low = None
-        self.big_close_time = None  # last deliberate close (early, guard, manual), trim mode
+        self.recover_phase = PHASE_REGULATE
+        self.big_close_time = None  # last deliberate close (early, guard, manual)
         self.stale_warned = False
         self.fallback_time = None  # last fallback closing update while samples are missing
+        self._actual_position = None
         self._rebase(position)
 
     def _rebase(self, position):
@@ -298,6 +303,11 @@ class TemperatureTargetFunction(VentFunctionABC):
             self.phase = PHASE_REGULATE
         self._log_event("manual move %.3f -> %.3f" % (old_position, new_position))
 
+    def set_target(self, target):
+        "Update target temperature without causing a proportional kick on the next control step"
+        self.target = float(target)
+        self.last_error = None
+
     def inverse(self, position):
         raise NotImplementedError("TemperatureTargetFunction has no time trajectory")
 
@@ -338,6 +348,7 @@ class TemperatureTargetFunction(VentFunctionABC):
             "probe_sum": round(self.probe_sum, 4),
             "probe_count": self.probe_count,
             "big_close_age": self._age(self.big_close_time),
+            "recover_phase": self.recover_phase,
         })
         return state
 
@@ -378,6 +389,8 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.probe_sum = state.get("probe_sum", 0.0)
         self.probe_count = state.get("probe_count", 0)
         self.big_close_time = self._time(state.get("big_close_age"))
+        self.recover_phase = state.get("recover_phase", PHASE_REGULATE)
+        self._actual_position = None
         self.spike_count = 0
         self.stale_warned = False
         self._log_event("resumed after %ds" % int(downtime))
@@ -408,23 +421,34 @@ class TemperatureTargetFunction(VentFunctionABC):
 
     ## Measurement and control
 
-    def update_temperature(self, temperature):
-        """Feed one temperature sample (degC). Runs the control law if started.
+    def update_temperature(self, temperature, actual_position=None):
+        """Feed one temperature sample (degC), optionally with the encoder's actual vent
+        position (0.0..1.0). Runs the control law if started.
 
-        Returns True if the sample was accepted, False if rejected as an outlier.
+        Returns True if the sample was accepted, False if rejected as invalid or an outlier.
         """
         now = self.time_func()
+        self._actual_position = actual_position
         if not self._filter(now, temperature):
             return False
         self.stale_warned = False
         if self.fallback_time is not None:
             self.fallback_time = None
+            # Rebase so trim mode doesn't snap back open to the pre-outage baseline
+            self._rebase(self.position)
+            self.last_error = None
             self._log_event("temperature samples resumed")
         if self.start_time is not None:
             self._control(now)
         return True
 
     def _filter(self, now, temperature):
+        # Reject NaN or physically impossible frames before they can poison the filter (including
+        # the very first sample after boot)
+        if temperature != temperature or not (MIN_VALID_TEMP <= temperature <= MAX_VALID_TEMP):
+            logger.warning("temp_control: rejected out-of-range temperature %s", temperature)
+            return False
+
         if self.filtered_temp is None:
             self.filtered_temp = temperature
             self.history = [(now, temperature)]
@@ -619,7 +643,8 @@ class TemperatureTargetFunction(VentFunctionABC):
                 self.pi_position = self.position
                 self.close_log = []
                 self._rebase(self.position)
-                self._set_phase(PHASE_REGULATE, elapsed, "fire recovered")
+                next_phase = self.recover_phase if below else PHASE_REGULATE
+                self._set_phase(next_phase, elapsed, "fire recovered")
             elif now - self.rescue_time >= self.recovery_time:
                 # More air didn't help: the fire is fuel-limited, not starved
                 if self.peaked_near_target:
@@ -674,24 +699,34 @@ class TemperatureTargetFunction(VentFunctionABC):
         a burn-out under the schedule's routine closing is the coal stage (both burns of 18 Oct
         2026 backed off as the fuel ran out)."""
         creep = dt / self.time_range if self.time_range > 0 else 0.0
-        self.baseline = min(1.0, self.baseline + creep)
-        if error > 0 and self.baseline < 1.0:
-            # Only a guard step that moves the vent is a deliberate close: on 24 Oct 2026 the
-            # guard held a closed vent over the target for 40 min, and the burn-out after backed
-            # off as if the guard had starved it
+        # Allow baseline to reach 1.0 - trim so a negative trim never traps the vent below 1.0,
+        # and gate guard/probing on the effective position (baseline + trim) rather than baseline
+        base_limit = max(1.0, 1.0 - self.trim)
+        if self.baseline + self.trim < 1.0:
+            self.baseline = min(base_limit, self.baseline + creep)
+        base_pos = self.baseline + self.trim
+        if error > 0 and base_pos < 1.0:
+            # Only a guard step that actually closes the vent is a deliberate close: on 24 Oct
+            # 2026 the guard held a closed vent over the target for 40 min, and the burn-out after
+            # backed off as if the guard had starved it
             step = min(self.max_close_rate * dt / 60, self.ki * error * dt / 60)
             if step > 0:
-                self.baseline = min(1.0, self.baseline + step)
+                self.baseline = min(base_limit, self.baseline + step)
+                base_pos = self.baseline + self.trim
                 self.big_close_time = now
-        if below and not falling and self.dither > 0 and self.baseline < 1.0:
+        amp = self._dither()
+        if below and not falling and self.dither > 0 and base_pos + amp < 0.98:
             self._probe(now)
         else:
             self.probe_sign = 0
             self.probe_start = None
             self.probe_rates = []
-        position = min(1.0, max(0.0, self.baseline + self.trim + self.probe_sign * self._dither()))
+        position = min(1.0, max(0.0, base_pos + self.probe_sign * amp))
         if self.probe_start is not None and now - self.probe_start >= self.probe_delay:
-            self.probe_sum += position
+            measured_pos = (
+                self._actual_position if self._actual_position is not None else position
+            )
+            self.probe_sum += measured_pos
             self.probe_count += 1
         if position > self.position + creep + 1e-6:
             # A closing step beyond the creep, remembered to attribute a later drop to it
@@ -765,6 +800,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.position = max(earlier_position, self.position - self.backoff_limit)
         self.rescues += 1
         self.rescue_time = now
+        self.recover_phase = self.phase
         self._rebase(self.position)
         reason = "starved by closing, back-off %.3f -> %.3f" % (old_position, self.position)
         self._set_phase(PHASE_RECOVERING, elapsed, reason)
