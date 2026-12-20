@@ -101,7 +101,7 @@ class LinearVentFunction(VentFunctionABC):
 
 class Monitoring(State):
 
-    def __init__(self, min_steps=5, override_sensitivity=0.01):
+    def __init__(self, min_steps=8, override_sensitivity=0.01):
         super().__init__("monitoring")
         self.min_steps = min_steps
         self.override_sensitivity = override_sensitivity
@@ -121,6 +121,7 @@ class Monitoring(State):
         vent = machine.data["vent"]
         vent.update_from_hardware(hardware.read_raw_angle())
         self.vent_position = vent.get_position()
+        machine.data["stall_cooldown_until"] = 0
 
     def update(self, machine):
         hardware = machine.data["hardware"]
@@ -137,6 +138,15 @@ class Monitoring(State):
         else:
             # Should initiate motion?
             ideal_position = func.get_position()
+            cooldown_until = machine.data.get("stall_cooldown_until", 0)
+            if cooldown_until:
+                now = func.time_func()
+                stall_target = machine.data.get("stall_target")
+                if now < cooldown_until and (
+                    stall_target is None or abs(ideal_position - stall_target) < 0.05
+                ):
+                    return
+                machine.data["stall_cooldown_until"] = 0
             steps = vent.move_to_position(ideal_position)[0]
             if steps >= self.min_steps or ideal_position > 0.999:
                 logger.debug("ideal_position=%.4f, steps=%d, displacement=%.3f", ideal_position, steps, displacement)
@@ -194,15 +204,24 @@ class Override(State):
             else:
                 func.adjust(position)
                 logger.info("Override: adjusted function to position %.3f", position)
+            machine.data["stall_cooldown_until"] = 0
             machine.set_state("monitoring")
 
 
 class Closing(State):
     """Move the air vent to the function's target position using chunked, stall-protected steps."""
 
-    def __init__(self, min_steps=2, overshoot=1, closed_threshold=0.999, move_chunk=15):
+    def __init__(
+        self,
+        min_steps=5,
+        overshoot=0,
+        closed_threshold=0.999,
+        move_chunk=15,
+        stall_cooldown=60.0,
+    ):
         super().__init__("closing")
         self.closed_threshold = closed_threshold
+        self.stall_cooldown = stall_cooldown
         self.mover = StepMover(
             min_steps=min_steps,
             overshoot=overshoot,
@@ -221,12 +240,28 @@ class Closing(State):
         machine.mqtt_loop()
         hardware = machine.data["hardware"]
         vent = machine.data["vent"]
-        self.ideal_position = machine.data["function"].get_position()
+        func = machine.data["function"]
+        self.ideal_position = func.get_position()
         if self.ideal_position < self.closed_threshold:
             if self.mover.step_toward(hardware, vent, self.ideal_position):
+                if self.mover.stalled and self.stall_cooldown > 0:
+                    machine.data["stall_cooldown_until"] = (
+                        func.time_func() + self.stall_cooldown
+                    )
+                    machine.data["stall_target"] = self.ideal_position
+                    logger.warning(
+                        "Closing: pausing retries for %.0fs after stall toward %.3f",
+                        self.stall_cooldown,
+                        self.ideal_position,
+                    )
+                else:
+                    machine.data["stall_cooldown_until"] = 0
                 machine.set_state("monitoring")
         else:
             machine.set_state("closed")
+
+    def exit(self, machine):
+        self.mover.release(machine.data["hardware"])
 
     def handle_move_request(self, machine, target_position):
         "Allow manual move requests while closing"
@@ -261,9 +296,9 @@ class Closed(State):
             remaining = steps + self.extra_steps
             while remaining > 0:
                 chunk = min(remaining, self.move_chunk)
-                hardware.close_vent(chunk)
-                vent.update_from_hardware(hardware.read_raw_angle())
                 remaining -= chunk
+                hardware.close_vent(chunk, release=(remaining == 0))
+                vent.update_from_hardware(hardware.read_raw_angle())
             time.sleep(0.1)
             vent.update_from_hardware(hardware.read_raw_angle())
         self.last_position = vent.get_position()

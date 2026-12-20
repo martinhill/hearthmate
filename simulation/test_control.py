@@ -46,22 +46,33 @@ class FakeHardware:
         self.jammed = jammed
         self.backlash_steps = backlash_steps
         self.step_calls = []
-        self.motor = types.SimpleNamespace(release=lambda: None)
+        self.release_flags = []
+        self.release_calls = 0
+        self.motor = types.SimpleNamespace(release=self._release_motor)
+
+    def _release_motor(self):
+        self.release_calls += 1
 
     def read_raw_angle(self):
         return int(round(self.angle)) % 4096
 
     def close_vent(self, steps, delay=0.05, release=True):
         self.step_calls.append(("close", steps))
+        self.release_flags.append(release)
         if not self.jammed:
-            effective = max(0.0, steps - self.backlash_steps)
+            effective = max(0.0, steps - (self.backlash_steps if release else 0.0))
             self.angle += effective * (4096.0 / 200.0)
+        if release:
+            self._release_motor()
 
     def open_vent(self, steps, delay=0.05, release=True):
         self.step_calls.append(("open", steps))
+        self.release_flags.append(release)
         if not self.jammed:
-            effective = max(0.0, steps - self.backlash_steps)
+            effective = max(0.0, steps - (self.backlash_steps if release else 0.0))
             self.angle -= effective * (4096.0 / 200.0)
+        if release:
+            self._release_motor()
 
     def __getattr__(self, name):
         return lambda *a, **k: None
@@ -120,10 +131,13 @@ def test_step_mover_chunking_and_stall():
             break
     assert done, "Move to 0.5 did not finish"
     assert abs(vent.get_position() - 0.5) < 0.025, f"Position off: {vent.get_position()}"
-    # Intermediate chunks must be 15 (no overshoot added to intermediate chunks)
+    # Intermediate chunks must be 15 with release=False (no overshoot/release tax per chunk),
+    # and the final chunk must release
     assert hw.step_calls[0] == ("close", 15)
+    assert hw.release_flags[0] is False
+    assert hw.release_flags[-1] is True
 
-    # Jammed motor with large remaining steps must abort after max_stalls chunks (no infinite loop)
+    # Jammed motor with large remaining steps must abort after max_stalls chunks and release coils
     hw_jam = FakeHardware(2917, jammed=True)
     vent_jam = Vent(open_position=2917, closed_position=1225, num_zero_crossings=1)
     mover.reset()
@@ -132,6 +146,8 @@ def test_step_mover_chunking_and_stall():
         ticks += 1
         assert ticks < 10, "StepMover looped indefinitely on jammed motor!"
     assert len(hw_jam.step_calls) == 2  # max_stalls = 2
+    assert mover.stalled is True
+    assert hw_jam.release_calls >= 1, "Stall abort must release stepper coils"
 
 
 def test_vent_closer_and_closed_edge_cases():
@@ -174,6 +190,36 @@ def test_vent_closer_and_closed_edge_cases():
     assert machine.current_state == "timed_close"
     assert closer.machine.current_state == "monitoring"
     assert closer.machine.data["vent_closed"] is False
+
+    # Stall cooldown: after Closing aborts on a jammed motor, Monitoring must pause retries
+    # until cooldown expires (or target shifts by >= 0.05) instead of hammering every tick
+    vent_s = Vent(open_position=2917, closed_position=1225, num_zero_crossings=1)
+    hw_s = FakeHardware(2917, jammed=True)
+    vent_s.update_from_hardware(hw_s.read_raw_angle())
+    clock_s = Clock(500.0)
+    func_s = LinearVentFunction(time_range=1800, time_func=clock_s)
+    closer_s = VentCloser(func_s, name="timed_close")
+    machine_s = StateMachine()
+    machine_s.data.update(hardware=hw_s, vent=vent_s, mqtt_client=None)
+    machine_s.add_state(closer_s)
+    machine_s.set_state("timed_close")
+    clock_s.t += 360.0  # ideal_position = 0.20 (~23 steps)
+    for _ in range(5):
+        machine_s.update()
+    assert closer_s.machine.current_state == "monitoring"
+    calls_after_stall = len(hw_s.step_calls)
+    assert calls_after_stall == 2
+    assert hw_s.release_calls >= 1
+    # Still within 60s cooldown: must NOT re-enter Closing
+    clock_s.t += 30.0
+    for _ in range(5):
+        machine_s.update()
+    assert closer_s.machine.current_state == "monitoring"
+    assert len(hw_s.step_calls) == calls_after_stall
+    # After cooldown expires: retries once and goes back into cooldown
+    clock_s.t += 35.0
+    machine_s.update()
+    assert closer_s.machine.current_state == "closing"
 
 
 def test_hotspot_temperature():

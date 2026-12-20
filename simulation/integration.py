@@ -15,8 +15,8 @@ class FakeHardware:
         self.angle = float(vent.open_position)  # unwrapped encoder units
         self.motor = types.SimpleNamespace(release=lambda: None)
     def read_raw_angle(self): return int(self.angle) % 4096
-    def close_vent(self, steps, delay=0.05): self._move(+steps)
-    def open_vent(self, steps, delay=0.05): self._move(-steps)
+    def close_vent(self, steps, delay=0.05, release=True): self._move(+steps)
+    def open_vent(self, steps, delay=0.05, release=True): self._move(-steps)
     def _move(self, steps):
         # move in quarter-revolution chunks so the encoder tracking sees every zero crossing
         while steps:
