@@ -1,3 +1,5 @@
+import os
+
 try:
     import adafruit_logging as logging
 except ImportError:
@@ -21,14 +23,16 @@ class StepMover:
     def __init__(
         self,
         min_steps=3,
-        overshoot=2,
+        overshoot=None,
         move_chunk=15,
         max_updates=3,
         max_stalls=2,
         max_chunks=25,
     ):
         self.min_steps = min_steps
-        self.overshoot = overshoot
+        self.overshoot = (
+            int(os.getenv("VENT_OVERSHOOT", 5)) if overshoot is None else int(overshoot)
+        )
         self.move_chunk = move_chunk
         self.max_updates = max_updates
         self.max_stalls = max_stalls
@@ -136,7 +140,7 @@ class StepMover:
 
 
 class MoveVentState(State):
-    def __init__(self, min_steps=3, overshoot=2, max_updates=3, move_chunk=15):
+    def __init__(self, min_steps=3, overshoot=None, max_updates=3, move_chunk=15):
         super().__init__("move_vent")
         self.target_position = None
         self.mover = StepMover(

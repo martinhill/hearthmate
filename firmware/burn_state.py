@@ -108,20 +108,59 @@ class BurnStateStore:
 
     ## Saving
 
+    def _read_vent_params(self, machine):
+        overshoot = None
+        closed_extra = None
+        for name in MODES:
+            closer = machine.states.get(name)
+            if closer is not None and hasattr(closer, "machine"):
+                closing = closer.machine.states.get("closing")
+                if closing is not None and overshoot is None:
+                    overshoot = closing.mover.overshoot
+                closed = closer.machine.states.get("closed")
+                if closed is not None and closed_extra is None:
+                    closed_extra = closed.extra_steps
+        return overshoot, closed_extra
+
+    def _apply_vent_params(self, machine, overshoot, closed_extra):
+        if overshoot is not None:
+            move_state = machine.states.get("move_vent")
+            if move_state is not None:
+                move_state.mover.overshoot = int(overshoot)
+            for name in MODES:
+                closer = machine.states.get(name)
+                if closer is not None and hasattr(closer, "machine"):
+                    closing = closer.machine.states.get("closing")
+                    if closing is not None:
+                        closing.mover.overshoot = int(overshoot)
+        if closed_extra is not None:
+            for name in MODES:
+                closer = machine.states.get(name)
+                if closer is not None and hasattr(closer, "machine"):
+                    closed = closer.machine.states.get("closed")
+                    if closed is not None:
+                        closed.extra_steps = int(closed_extra)
+
     def snapshot(self, machine, sequence_id):
         "The state to save, as a dict"
         mode = active_mode(machine)
+        vent_overshoot, closed_extra = self._read_vent_params(machine)
+        settings = {
+            "target": self.functions["temp_control"].target,
+            "time_range": self.functions["timed_close"].time_range,
+            "step_params": self.hardware.step_params,
+        }
+        if vent_overshoot is not None:
+            settings["vent_overshoot"] = vent_overshoot
+        if closed_extra is not None:
+            settings["closed_extra_steps"] = closed_extra
         state = {
             "v": SAVE_VERSION,
             "clock": self.clock(),
             "mode": mode,
             "vent": round(machine.data["vent"].get_position(), 4),
             "seq": sequence_id,
-            "settings": {
-                "target": self.functions["temp_control"].target,
-                "time_range": self.functions["timed_close"].time_range,
-                "step_params": self.hardware.step_params,
-            },
+            "settings": settings,
         }
         if mode:
             closer = machine.states[mode]
@@ -222,6 +261,11 @@ class BurnStateStore:
         for function in self.functions.values():
             function.time_range = settings["time_range"]
         self.hardware.step_params.update(settings["step_params"])
+        self._apply_vent_params(
+            machine,
+            settings.get("vent_overshoot"),
+            settings.get("closed_extra_steps"),
+        )
 
         mode = saved["mode"]
         if mode is None:

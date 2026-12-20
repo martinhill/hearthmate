@@ -361,6 +361,137 @@ def test_temperature_target_bugs_fixed():
     assert abs((ctl.probe_sum / ctl.probe_count) - 0.33) < 1e-6
 
 
+def test_vent_param_tuning_and_persistence():
+    from burn_state import BurnStateStore
+
+    # 1. Default tuned values (empirical 5-8 step springback compensation)
+    env_keys = (
+        "VENT_OVERSHOOT",
+        "VENT_CLOSED_EXTRA_STEPS",
+        "VENT_MIN_STEPS",
+        "VENT_CLOSING_MIN_STEPS",
+        "VENT_STALL_COOLDOWN",
+    )
+    saved_env = {k: os.environ.pop(k, None) for k in env_keys}
+    try:
+        clock = Clock(0.0)
+        mv = MoveVentState()
+        vc = VentCloser(LinearVentFunction(time_range=1800, time_func=clock), name="timed_close")
+        assert mv.mover.overshoot == 5
+        assert vc.machine.states["monitoring"].min_steps == 8
+        assert vc.machine.states["closing"].mover.min_steps == 5
+        assert vc.machine.states["closing"].mover.overshoot == 5
+        assert vc.machine.states["closing"].stall_cooldown == 60.0
+        assert vc.machine.states["closed"].extra_steps == 7
+
+        # 2. Environment variable overrides
+        os.environ["VENT_OVERSHOOT"] = "6"
+        os.environ["VENT_CLOSED_EXTRA_STEPS"] = "9"
+        os.environ["VENT_MIN_STEPS"] = "10"
+        os.environ["VENT_CLOSING_MIN_STEPS"] = "4"
+        os.environ["VENT_STALL_COOLDOWN"] = "45"
+        mv2 = MoveVentState()
+        vc2 = VentCloser(LinearVentFunction(time_range=1800, time_func=clock), name="timed_close")
+        assert mv2.mover.overshoot == 6
+        assert vc2.machine.states["monitoring"].min_steps == 10
+        assert vc2.machine.states["closing"].mover.min_steps == 4
+        assert vc2.machine.states["closing"].mover.overshoot == 6
+        assert vc2.machine.states["closing"].stall_cooldown == 45.0
+        assert vc2.machine.states["closed"].extra_steps == 9
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # 3. HomeAssistant MQTT setters, discovery entities, and BurnStateStore persistence
+    import json
+
+    stub_names = ("wifi", "adafruit_logging", "adafruit_minimqtt", "adafruit_minimqtt.adafruit_minimqtt")
+    prev_mods = {n: sys.modules.get(n) for n in stub_names}
+    cal_keys = ("OPEN_POSITION", "CLOSED_POSITION", "NUM_ZERO_CROSSINGS")
+    prev_cal = {k: os.environ.get(k) for k in cal_keys}
+    try:
+        os.environ["OPEN_POSITION"] = "2917"
+        os.environ["CLOSED_POSITION"] = "1225"
+        os.environ["NUM_ZERO_CROSSINGS"] = "1"
+        sys.modules["wifi"] = types.SimpleNamespace(radio=types.SimpleNamespace(ap_info=None))
+        sys.modules["adafruit_logging"] = logging
+        mmqtt_mod = types.SimpleNamespace(MMQTTStateError=RuntimeError)
+        sys.modules["adafruit_minimqtt"] = types.SimpleNamespace(adafruit_minimqtt=mmqtt_mod)
+        sys.modules["adafruit_minimqtt.adafruit_minimqtt"] = mmqtt_mod
+        from homeassistant import HomeAssistant
+
+        clock = Clock(100.0)
+        vent = Vent(open_position=2917, closed_position=1225, num_zero_crossings=1)
+        hw = FakeHardware(2917)
+        hw.step_params = {"initial_delay": 0.1, "min_delay": 0.05, "final_delay": 0.1, "acceleration": 0.025, "deceleration": 0.025}
+        vent.update_from_hardware(hw.read_raw_angle())
+        lf = LinearVentFunction(time_range=2700, time_func=clock)
+        tf = TemperatureTargetFunction(time_range=2700, time_func=clock)
+        machine = StateMachine()
+        machine.data.update(hardware=hw, vent=vent, mqtt_client=None)
+        machine.add_state(MoveVentState())
+        machine.add_state(VentCloser(lf, name="timed_close"))
+        machine.add_state(VentCloser(tf, name="temp_control"))
+        machine.set_state("temp_control")
+
+        ha = HomeAssistant(machine, "burnie", "burnie")
+        disc = json.loads(ha.mqtt_discovery()["message"])
+        assert "vent_overshoot" in disc["cmps"]
+        assert "closed_extra_steps" in disc["cmps"]
+        handlers = ha.get_command_handlers()
+        handlers["burnie/vent_params/overshoot/set"]("9")
+        handlers["burnie/vent_params/closed_extra_steps/set"]("11")
+        assert machine.states["move_vent"].mover.overshoot == 9
+        assert machine.states["timed_close"].machine.states["closing"].mover.overshoot == 9
+        assert machine.states["temp_control"].machine.states["closing"].mover.overshoot == 9
+        assert machine.states["timed_close"].machine.states["closed"].extra_steps == 11
+        assert machine.states["temp_control"].machine.states["closed"].extra_steps == 11
+        # Clamp bounds
+        handlers["burnie/vent_params/overshoot/set"]("99")
+        handlers["burnie/vent_params/closed_extra_steps/set"]("-5")
+        assert machine.states["temp_control"].machine.states["closing"].mover.overshoot == 15
+        assert machine.states["temp_control"].machine.states["closed"].extra_steps == 0
+
+        # BurnStateStore round-trip + backwards compatibility
+        store = BurnStateStore(
+            None, "burnie/controller/saved", {"timed_close": lf, "temp_control": tf}, hw, clock=clock
+        )
+        snap = store.snapshot(machine, 42)
+        assert snap["settings"]["vent_overshoot"] == 15
+        assert snap["settings"]["closed_extra_steps"] == 0
+
+        # Restore into fresh machine with defaults
+        machine2 = StateMachine()
+        lf2 = LinearVentFunction(time_range=2700, time_func=clock)
+        tf2 = TemperatureTargetFunction(time_range=2700, time_func=clock)
+        machine2.data.update(hardware=hw, vent=vent, mqtt_client=None)
+        machine2.add_state(MoveVentState())
+        machine2.add_state(VentCloser(lf2, name="timed_close"))
+        machine2.add_state(VentCloser(tf2, name="temp_control"))
+        store2 = BurnStateStore(
+            None, "burnie/controller/saved", {"timed_close": lf2, "temp_control": tf2}, hw, clock=clock
+        )
+        clock.t += 10.0
+        store2.restore(machine2, snap)
+        assert machine2.states["move_vent"].mover.overshoot == 15
+        assert machine2.states["temp_control"].machine.states["closing"].mover.overshoot == 15
+        assert machine2.states["temp_control"].machine.states["closed"].extra_steps == 0
+    finally:
+        for k, v in prev_cal.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        for n, m in prev_mods.items():
+            if m is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = m
+
+
 def main():
     tests = [
         test_airvent_single_turn_and_multiturn,
@@ -368,6 +499,7 @@ def main():
         test_vent_closer_and_closed_edge_cases,
         test_hotspot_temperature,
         test_temperature_target_bugs_fixed,
+        test_vent_param_tuning_and_persistence,
     ]
     for fn in tests:
         fn()
