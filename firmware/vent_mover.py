@@ -20,8 +20,8 @@ class StepMover:
 
     def __init__(
         self,
-        min_steps=2,
-        overshoot=1,
+        min_steps=3,
+        overshoot=2,
         move_chunk=15,
         max_updates=3,
         max_stalls=2,
@@ -116,7 +116,7 @@ class StepMover:
 
 
 class MoveVentState(State):
-    def __init__(self, min_steps=2, overshoot=1, max_updates=3, move_chunk=15):
+    def __init__(self, min_steps=3, overshoot=2, max_updates=3, move_chunk=15):
         super().__init__("move_vent")
         self.target_position = None
         self.mover = StepMover(

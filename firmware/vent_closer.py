@@ -101,7 +101,7 @@ class LinearVentFunction(VentFunctionABC):
 
 class Monitoring(State):
 
-    def __init__(self, min_steps=5, override_sensitivity=0.01):
+    def __init__(self, min_steps=8, override_sensitivity=0.01):
         super().__init__("monitoring")
         self.min_steps = min_steps
         self.override_sensitivity = override_sensitivity
@@ -200,7 +200,7 @@ class Override(State):
 class Closing(State):
     """Move the air vent to the function's target position using chunked, stall-protected steps."""
 
-    def __init__(self, min_steps=2, overshoot=1, closed_threshold=0.999, move_chunk=15):
+    def __init__(self, min_steps=5, overshoot=0, closed_threshold=0.999, move_chunk=15):
         super().__init__("closing")
         self.closed_threshold = closed_threshold
         self.mover = StepMover(

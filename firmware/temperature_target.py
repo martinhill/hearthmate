@@ -19,8 +19,8 @@ PHASE_COALS = "coals"
 
 # Longest time step (s) one control update may act on
 MAX_CONTROL_DT = 30
-# Smallest vent move the actuator makes (Monitoring.min_steps = 5 motor steps), vent fraction
-ACTUATOR_DEADBAND = 0.045
+# Smallest vent move the actuator makes (Monitoring.min_steps = 8 motor steps), vent fraction
+ACTUATOR_DEADBAND = 0.07
 # Physical sanity bounds (degC) to reject corrupted MLX90640 frames (e.g. > 600C or NaN)
 MIN_VALID_TEMP = -20.0
 MAX_VALID_TEMP = 550.0
