@@ -1,3 +1,4 @@
+import os
 import time
 
 try:
@@ -101,9 +102,11 @@ class LinearVentFunction(VentFunctionABC):
 
 class Monitoring(State):
 
-    def __init__(self, min_steps=8, override_sensitivity=0.01):
+    def __init__(self, min_steps=None, override_sensitivity=0.01):
         super().__init__("monitoring")
-        self.min_steps = min_steps
+        self.min_steps = (
+            int(os.getenv("VENT_MIN_STEPS", 8)) if min_steps is None else int(min_steps)
+        )
         self.override_sensitivity = override_sensitivity
 
     def enter(self, machine):
@@ -213,17 +216,26 @@ class Closing(State):
 
     def __init__(
         self,
-        min_steps=5,
-        overshoot=0,
+        min_steps=None,
+        overshoot=None,
         closed_threshold=0.999,
         move_chunk=15,
-        stall_cooldown=60.0,
+        stall_cooldown=None,
     ):
         super().__init__("closing")
         self.closed_threshold = closed_threshold
-        self.stall_cooldown = stall_cooldown
+        self.stall_cooldown = (
+            float(os.getenv("VENT_STALL_COOLDOWN", 60.0))
+            if stall_cooldown is None
+            else float(stall_cooldown)
+        )
+        resolved_min_steps = (
+            int(os.getenv("VENT_CLOSING_MIN_STEPS", 5))
+            if min_steps is None
+            else int(min_steps)
+        )
         self.mover = StepMover(
-            min_steps=min_steps,
+            min_steps=resolved_min_steps,
             overshoot=overshoot,
             move_chunk=move_chunk,
         )
@@ -274,13 +286,17 @@ class Closed(State):
     """
 
     def __init__(
-        self, open_position_threshold=0.1, extra_steps=2, sensitivity=0.001,
+        self, open_position_threshold=0.1, extra_steps=None, sensitivity=0.001,
         reopen_threshold=0.98, move_chunk=15,
     ):
         super().__init__("closed")
         self.open_position_threshold = open_position_threshold
         self.reopen_threshold = reopen_threshold
-        self.extra_steps = extra_steps
+        self.extra_steps = (
+            int(os.getenv("VENT_CLOSED_EXTRA_STEPS", 7))
+            if extra_steps is None
+            else int(extra_steps)
+        )
         self.sensitivity = sensitivity
         self.move_chunk = move_chunk
 

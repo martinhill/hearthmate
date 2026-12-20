@@ -52,6 +52,12 @@ STEP_ACCELERATION = "0.025"
 STEP_DECELERATION = "0.025"
 # STEP_MIN_DELAY = "0.05"
 # MOTOR_STEPS_PER_REVOLUTION = 200
+# Linkage friction / seating (steps, s); VENT_OVERSHOOT & VENT_CLOSED_EXTRA_STEPS are also in HA
+# VENT_OVERSHOOT = 5
+# VENT_CLOSED_EXTRA_STEPS = 7
+# VENT_MIN_STEPS = 8
+# VENT_CLOSING_MIN_STEPS = 5
+# VENT_STALL_COOLDOWN = 60
 
 # --- System ------------------------------------------------------------------------------------
 LOG_LEVEL = "DEBUG"

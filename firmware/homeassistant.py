@@ -432,6 +432,38 @@ class HomeAssistant:
                         {"topic": f"{self.topic_prefix}/status"},
                     ],
                 },
+                "vent_overshoot": {
+                    "name": "Vent Overshoot",
+                    "p": "number",
+                    "unique_id": f"{self.device_name}_vent_overshoot",
+                    "command_topic": f"{self.topic_prefix}/vent_params/overshoot/set",
+                    "state_topic": f"{self.topic_prefix}/vent_params/overshoot/state",
+                    "unit_of_meas": "steps",
+                    "min": 0,
+                    "max": 15,
+                    "step": 1,
+                    "mode": "box",
+                    "ent_cat": "config",
+                    "avty": [
+                        {"topic": f"{self.topic_prefix}/status"},
+                    ],
+                },
+                "closed_extra_steps": {
+                    "name": "Closed Extra Steps",
+                    "p": "number",
+                    "unique_id": f"{self.device_name}_closed_extra_steps",
+                    "command_topic": f"{self.topic_prefix}/vent_params/closed_extra_steps/set",
+                    "state_topic": f"{self.topic_prefix}/vent_params/closed_extra_steps/state",
+                    "unit_of_meas": "steps",
+                    "min": 0,
+                    "max": 15,
+                    "step": 1,
+                    "mode": "box",
+                    "ent_cat": "config",
+                    "avty": [
+                        {"topic": f"{self.topic_prefix}/status"},
+                    ],
+                },
                 "position_error": {
                     "name": "Position Error",
                     "p": "sensor",
@@ -538,6 +570,58 @@ class HomeAssistant:
         except ValueError as e:
             logger.error("set_step_param %s: %s", param_name, e)
 
+    def _get_vent_overshoot(self):
+        for name in ("temp_control", "timed_close"):
+            state = self.machine.states.get(name)
+            if state is not None and hasattr(state, "machine"):
+                closing = state.machine.states.get("closing")
+                if closing is not None:
+                    return closing.mover.overshoot
+        move_state = self.machine.states.get("move_vent")
+        if move_state is not None:
+            return move_state.mover.overshoot
+        return None
+
+    def _get_closed_extra_steps(self):
+        for name in ("temp_control", "timed_close"):
+            state = self.machine.states.get(name)
+            if state is not None and hasattr(state, "machine"):
+                closed = state.machine.states.get("closed")
+                if closed is not None:
+                    return closed.extra_steps
+        return None
+
+    def set_vent_overshoot(self, message: str):
+        "Update final-chunk overshoot (steps) on Closing and MoveVentState"
+        try:
+            value = max(0, min(int(round(float(message))), 15))
+            move_state = self.machine.states.get("move_vent")
+            if move_state is not None:
+                move_state.mover.overshoot = value
+            for name in ("timed_close", "temp_control"):
+                state = self.machine.states.get(name)
+                if state is not None and hasattr(state, "machine"):
+                    closing = state.machine.states.get("closing")
+                    if closing is not None:
+                        closing.mover.overshoot = value
+            logger.info("Set vent overshoot to %d steps", value)
+        except ValueError as e:
+            logger.error("set_vent_overshoot: %s", e)
+
+    def set_closed_extra_steps(self, message: str):
+        "Update extra seating steps used when entering Closed"
+        try:
+            value = max(0, min(int(round(float(message))), 15))
+            for name in ("timed_close", "temp_control"):
+                state = self.machine.states.get(name)
+                if state is not None and hasattr(state, "machine"):
+                    closed = state.machine.states.get("closed")
+                    if closed is not None:
+                        closed.extra_steps = value
+            logger.info("Set closed extra_steps to %d steps", value)
+        except ValueError as e:
+            logger.error("set_closed_extra_steps: %s", e)
+
     def get_command_handlers(self) -> dict[str, Callable[[str], None]]:
         "Provide the callbacks for MQTT command_topics"
         return {
@@ -558,6 +642,10 @@ class HomeAssistant:
             ),
             f"{self.topic_prefix}/step_params/deceleration/set": (
                 lambda msg: self.set_step_param("deceleration", 0.001, 0.1, msg)
+            ),
+            f"{self.topic_prefix}/vent_params/overshoot/set": self.set_vent_overshoot,
+            f"{self.topic_prefix}/vent_params/closed_extra_steps/set": (
+                self.set_closed_extra_steps
             ),
             f"{self.discovery_prefix}/status": self.ha_status,
         }
@@ -708,6 +796,14 @@ class HomeAssistant:
             self.update_mqtt_state(
                 f"step_params/{param_name}/state", f"{param_value:.4f}"
             )
+
+        # Publish vent_params state to Home Assistant
+        vent_overshoot = self._get_vent_overshoot()
+        if vent_overshoot is not None:
+            self.update_mqtt_state("vent_params/overshoot/state", str(vent_overshoot))
+        closed_extra = self._get_closed_extra_steps()
+        if closed_extra is not None:
+            self.update_mqtt_state("vent_params/closed_extra_steps/state", str(closed_extra))
 
         # Publish encoder_raw_angle state to Home Assistant
         self.update_mqtt_state("encoder_raw_angle/state", self.vent.last_angle)
