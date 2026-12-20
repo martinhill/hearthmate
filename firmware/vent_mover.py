@@ -39,6 +39,13 @@ class StepMover:
         self.update_counter = self.max_updates
         self.stall_count = 0
         self.chunk_count = 0
+        self.stalled = False
+
+    def release(self, hardware):
+        "Release stepper coils so they are never left energized between moves"
+        motor = getattr(hardware, "motor", None)
+        if motor is not None:
+            motor.release()
 
     def step_toward(self, hardware, vent, target_position):
         """Advance one chunk toward target_position.
@@ -50,6 +57,7 @@ class StepMover:
         steps, direction, _, _ = vent.move_to_position(target_position)
 
         if steps <= self.min_steps or self.update_counter <= 0:
+            self.release(hardware)
             return True
         if self.chunk_count >= self.max_chunks:
             logger.warning(
@@ -58,10 +66,13 @@ class StepMover:
                 vent.get_position(),
                 target_position,
             )
+            self.release(hardware)
             return True
 
         is_final_chunk = steps <= self.move_chunk
         chunk = steps + self.overshoot if is_final_chunk else self.move_chunk
+        # Hold coils between intermediate chunks so multi-chunk moves don't pay linkage
+        # windup/springback on every chunk; release once on the final chunk or on abort
         if direction == vent.DIR_OPEN:
             logger.debug(
                 "StepMover: opening %d steps (rem=%d, counter=%d)",
@@ -69,7 +80,7 @@ class StepMover:
                 steps,
                 self.update_counter,
             )
-            hardware.open_vent(chunk)
+            hardware.open_vent(chunk, release=is_final_chunk)
         elif direction == vent.DIR_CLOSE:
             logger.debug(
                 "StepMover: closing %d steps (rem=%d, counter=%d)",
@@ -77,7 +88,7 @@ class StepMover:
                 steps,
                 self.update_counter,
             )
-            hardware.close_vent(chunk)
+            hardware.close_vent(chunk, release=is_final_chunk)
 
         self.chunk_count += 1
         if is_final_chunk:
@@ -87,6 +98,8 @@ class StepMover:
         vent.update_from_hardware(hardware.read_raw_angle())
         new_steps, new_direction, _, _ = vent.move_to_position(target_position)
         if new_steps <= self.min_steps:
+            if not is_final_chunk:
+                self.release(hardware)
             return True
 
         progress = (steps - new_steps) if new_direction == direction else (steps + new_steps)
@@ -103,16 +116,23 @@ class StepMover:
                 target_position,
             )
             if self.stall_count >= self.max_stalls:
+                self.stalled = True
                 logger.error(
                     "StepMover: motor stalled at %.3f (target %.3f); aborting move",
                     vent.get_position(),
                     target_position,
                 )
+                if not is_final_chunk:
+                    self.release(hardware)
                 return True
         else:
             self.stall_count = 0
 
-        return self.update_counter <= 0
+        if self.update_counter <= 0:
+            if not is_final_chunk:
+                self.release(hardware)
+            return True
+        return False
 
 
 class MoveVentState(State):
@@ -146,3 +166,6 @@ class MoveVentState(State):
         if self.mover.step_toward(hardware, vent, self.target_position):
             logger.info("Target reached, popping state")
             machine.pop_state()
+
+    def exit(self, machine):
+        self.mover.release(machine.data["hardware"])
