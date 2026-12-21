@@ -555,6 +555,94 @@ def test_vent_param_tuning_and_persistence():
                 sys.modules[n] = m
 
 
+def test_hybrid_ignition_criteria():
+    # 1. Cold-start fast path: catches around ~100-115C on brisk sustained climb, closes to
+    #    early_position=0.25, holds at 0.25 until filtered_temp >= cold_hold_temp (140C), then closes
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    catch_temp = None
+    pos_at_125 = None
+    for i in range(180):  # 30 min at +6 C/min from 30C
+        ctl.update_temperature(30.0 + (clock.t / 60.0) * 6.0)
+        if catch_temp is None and ctl.phase == PHASE_REGULATE:
+            catch_temp = ctl.filtered_temp
+            assert abs(ctl.position - 0.25) < 1e-6, f"Expected early_position 0.25, got {ctl.position}"
+        if ctl.phase == PHASE_REGULATE and 124.0 <= ctl.filtered_temp <= 130.0:
+            pos_at_125 = ctl.position
+        if ctl.filtered_temp >= 160.0:
+            break
+        clock.t += 10
+    assert catch_temp is not None and 100.0 <= catch_temp < 120.0, f"Unexpected cold fast catch: {catch_temp}"
+    assert pos_at_125 is not None and abs(pos_at_125 - 0.25) < 1e-6, f"Should hold at 0.25 below 140C, got {pos_at_125}"
+    assert ctl.position > 0.25, f"Should resume closing above 140C, got {ctl.position}"
+
+    # 2. Cold-start kindling flash rejection: brief spike to 110C that rolls over before 60s
+    #    sustained climb must NOT falsely enter regulate
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    # 0..4 min: 30 -> 115C (sharp kindling flash), 4..9 min: cools back to 75C
+    for _ in range(54):
+        m = clock.t / 60.0
+        temp = (30.0 + (115.0 - 30.0) * (m / 4.0)) if m <= 4.0 else (115.0 - (m - 4.0) * 8.0)
+        ctl.update_temperature(temp)
+        clock.t += 10
+    assert ctl.phase == PHASE_IGNITION, f"Kindling flash falsely triggered {ctl.phase}"
+    assert ctl.position == 0.0
+
+    # 3. Cold-start slow/damp fallback: +1.0 C/min never hits fast slope, catches at cold_ignition_temp (140C)
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    catch_temp = None
+    for _ in range(800):  # up to 133 min at +1.0 C/min
+        ctl.update_temperature(30.0 + (clock.t / 60.0) * 1.0)
+        if ctl.phase == PHASE_REGULATE:
+            catch_temp = ctl.filtered_temp
+            break
+        clock.t += 10
+    assert catch_temp is not None and 140.0 <= catch_temp < 145.0, f"Unexpected slow fallback catch: {catch_temp}"
+
+    # 4. Warm/hot reload fast path: catches around low + 15..20C on brisk climb (not +40C)
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    # Brief post-reload dip 140 -> 130C over 1 min, then brisk +4 C/min climb
+    catch_temp = None
+    for _ in range(60):
+        m = clock.t / 60.0
+        temp = (140.0 - 10.0 * m) if m <= 1.0 else (130.0 + 4.0 * (m - 1.0))
+        ctl.update_temperature(temp)
+        if ctl.phase == PHASE_REGULATE:
+            catch_temp = ctl.filtered_temp
+            break
+        clock.t += 10
+    assert catch_temp is not None and catch_temp < 162.0, f"Warm reload waited too long: {catch_temp}"
+
+    # 5. ignition_fast_timer survives save_state / restore_state and defaults to 0.0 on older saves
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    for _ in range(90):
+        ctl.update_temperature(30.0 + (clock.t / 60.0) * 6.0)
+        if ctl.ignition_fast_timer > 0 and ctl.phase == PHASE_IGNITION:
+            break
+        clock.t += 10
+    assert ctl.phase == PHASE_IGNITION and ctl.ignition_fast_timer > 0
+    saved = ctl.save_state()
+    assert saved["ignition_fast_timer"] == round(ctl.ignition_fast_timer, 2)
+    ctl2 = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    clock.t += 10
+    ctl2.restore_state(saved, 10)
+    assert abs(ctl2.ignition_fast_timer - saved["ignition_fast_timer"]) < 1e-6
+    saved_old = dict(saved)
+    saved_old.pop("ignition_fast_timer")
+    ctl3 = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl3.restore_state(saved_old, 10)
+    assert ctl3.ignition_fast_timer == 0.0
+
+
 def main():
     tests = [
         test_airvent_single_turn_and_multiturn,
@@ -563,6 +651,7 @@ def main():
         test_hotspot_temperature,
         test_temperature_target_bugs_fixed,
         test_vent_param_tuning_and_persistence,
+        test_hybrid_ignition_criteria,
     ]
     for fn in tests:
         fn()
