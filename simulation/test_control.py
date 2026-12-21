@@ -360,6 +360,69 @@ def test_temperature_target_bugs_fixed():
     assert ctl.probe_count > 0
     assert abs((ctl.probe_sum / ctl.probe_count) - 0.33) < 1e-6
 
+    # 8. Adaptive cold-start burn-out below target does NOT back off after routine baseline creep
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2400, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    # 0..20m climb 38 -> 150C, 20..38m climb 150 -> 238C, 38..60m cool 238 -> 205C
+    def cold_trace(t_s):
+        m = t_s / 60.0
+        if m <= 20:
+            return 38.0 + (150.0 - 38.0) * (m / 20.0)
+        if m <= 38:
+            return 150.0 + (238.0 - 150.0) * ((m - 20.0) / 18.0)
+        return 238.0 - 1.5 * (m - 38.0)
+
+    min_pos_after_peak = 1.0
+    while clock.t <= 60 * 60:
+        ctl.update_temperature(cold_trace(clock.t))
+        if clock.t >= 38 * 60:
+            min_pos_after_peak = min(min_pos_after_peak, ctl.get_position())
+        clock.t += 10
+    assert ctl.rescues == 0, f"Unexpected back-off on routine cold-start burn-out: {ctl.rescues}"
+    assert ctl.phase == PHASE_STALLED, f"Expected stalled, got {ctl.phase}"
+    assert min_pos_after_peak >= 0.45, f"Vent opened during burn-out: {min_pos_after_peak}"
+    assert ctl.get_position() > 0.9, f"Vent did not finish closing: {ctl.get_position()}"
+
+    # 9. Failed recovering bails out at recovery_time/2 when still actively falling and restores
+    #    pre_backoff_position (persisted across save_state/restore_state)
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2400, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    ctl.phase = PHASE_REGULATE
+    ctl.position = 0.25
+    ctl.pi_position = 0.25
+    for i in range(40):  # warm up filter to ~235C
+        ctl.update_temperature(235.0)
+        clock.t += 10
+    # Deliberate manual close to 0.65 followed by steady cooling -> triggers back-off to 0.40
+    ctl.adjust(0.65)
+    t_now = 235.0
+    while ctl.phase != PHASE_RECOVERING and clock.t < 2000:
+        t_now -= 0.35  # -2.1 C/min
+        ctl.update_temperature(t_now)
+        clock.t += 10
+    assert ctl.phase == PHASE_RECOVERING
+    assert abs(ctl.pre_backoff_position - 0.65) < 1e-3
+    assert ctl.get_position() < 0.45
+    # Verify save_state/restore_state preserves pre_backoff_position
+    saved = ctl.save_state()
+    assert abs(saved["pre_backoff_position"] - 0.65) < 1e-3
+    ctl2 = TemperatureTargetFunction(target=300, time_range=2400, time_func=clock, regulate="adaptive")
+    ctl2.restore_state(saved, 10.0)
+    assert abs(ctl2.pre_backoff_position - 0.65) < 1e-3
+    # Keep cooling steadily: must bail out shortly after recovery_time/2 (300s) and restore >= 0.65
+    rescue_start = ctl2.rescue_time
+    while ctl2.phase == PHASE_RECOVERING and clock.t - rescue_start < 700:
+        t_now -= 0.35
+        ctl2.update_temperature(t_now)
+        clock.t += 10
+    bail_time = clock.t - rescue_start
+    assert ctl2.phase == PHASE_STALLED, f"Expected stalled after failed recovery, got {ctl2.phase}"
+    assert bail_time < 360, f"Did not bail out early at recovery_time/2: waited {bail_time}s"
+    assert ctl2.get_position() >= 0.65, f"Did not restore pre_backoff_position: {ctl2.get_position()}"
+    assert ctl2.pre_backoff_position is None
+
 
 def test_vent_param_tuning_and_persistence():
     from burn_state import BurnStateStore

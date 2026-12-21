@@ -244,6 +244,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.confirm_timer = 0.0
         self.rescues = 0
         self.rescue_time = None
+        self.pre_backoff_position = None
         self.ignition_low = None
         self.stall_low = None
         self.recover_phase = PHASE_REGULATE
@@ -305,6 +306,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.confirm_timer = 0.0
         if self.phase == PHASE_RECOVERING:
             self.phase = PHASE_REGULATE
+            self.pre_backoff_position = None
         self._log_event("manual move %.3f -> %.3f" % (old_position, new_position))
 
     def set_target(self, target):
@@ -353,6 +355,7 @@ class TemperatureTargetFunction(VentFunctionABC):
             "probe_count": self.probe_count,
             "big_close_age": self._age(self.big_close_time),
             "recover_phase": self.recover_phase,
+            "pre_backoff_position": rnd(self.pre_backoff_position, 4),
         })
         return state
 
@@ -394,6 +397,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.probe_count = state.get("probe_count", 0)
         self.big_close_time = self._time(state.get("big_close_age"))
         self.recover_phase = state.get("recover_phase", PHASE_REGULATE)
+        self.pre_backoff_position = state.get("pre_backoff_position")
         self._actual_position = None
         self.spike_count = 0
         self.stale_warned = False
@@ -650,19 +654,47 @@ class TemperatureTargetFunction(VentFunctionABC):
             return
 
         if self.phase == PHASE_RECOVERING:
+            recovery_elapsed = now - self.rescue_time
+            still_falling = (
+                recovery_elapsed >= self.recovery_time / 2
+                and falling
+                and self.slope * 60 < -self.plateau_slope
+            )
             if rising or not below:
                 self.last_error = error
                 self.pi_position = self.position
                 self.close_log = []
+                self.pre_backoff_position = None
                 self._rebase(self.position)
                 next_phase = self.recover_phase if below else PHASE_REGULATE
                 self._set_phase(next_phase, elapsed, "fire recovered")
-            elif now - self.rescue_time >= self.recovery_time:
-                # More air didn't help: the fire is fuel-limited, not starved
+            elif recovery_elapsed >= self.recovery_time or still_falling:
+                # More air didn't help: the fire is fuel-limited, not starved. Undo the
+                # failed back-off immediately instead of wasting minutes crawling back
+                # through the stroke that was already closed.
+                restore_note = ""
+                if (
+                    self.pre_backoff_position is not None
+                    and self.pre_backoff_position > self.position
+                ):
+                    old_pos = self.position
+                    self.position = self.pre_backoff_position
+                    self.pi_position = self.position
+                    self._rebase(self.position)
+                    restore_note = " (restoring vent %.3f -> %.3f)" % (old_pos, self.position)
+                self.pre_backoff_position = None
                 if self.peaked_near_target:
-                    self._set_phase(PHASE_COALS, elapsed, "no response to back-off: coal stage")
+                    self._set_phase(
+                        PHASE_COALS,
+                        elapsed,
+                        "no response to back-off: coal stage" + restore_note,
+                    )
                 else:
-                    self._set_phase(PHASE_STALLED, elapsed, "fire did not recover after back-off")
+                    self._set_phase(
+                        PHASE_STALLED,
+                        elapsed,
+                        "fire did not recover after back-off" + restore_note,
+                    )
             return
 
         if self.phase == PHASE_STALLED:
@@ -726,11 +758,11 @@ class TemperatureTargetFunction(VentFunctionABC):
         step = min(max_step, max(base_step, guard_step))
         if step > 0 and self.position < 1.0:
             # Count a guard step as a deliberate close only when it meaningfully accelerates
-            # beyond the routine linear closer rate (avoids false back-offs from tiny nudges)
+            # beyond the routine linear closer rate (avoids false back-offs from routine
+            # baseline creep when a cold-start or small load naturally burns down below target)
             deliberate = guard_step > max(base_step, base_rate * dt) * 1.5
             if deliberate:
                 self.big_close_time = now
-            if deliberate or not self.peaked_near_target:
                 if not self.close_log or now - self.close_log[-1][0] >= 10:
                     self._log_close(now, self.position)
             self.position = min(1.0, self.position + step)
@@ -740,7 +772,7 @@ class TemperatureTargetFunction(VentFunctionABC):
             recent_big_close = (
                 self.big_close_time is not None and now - self.big_close_time <= self.stall_window
             )
-            if recent_big_close or (self.close_log and not self.peaked_near_target):
+            if recent_big_close:
                 self._back_off(now, elapsed)
             elif self.peaked_near_target:
                 self._set_phase(PHASE_COALS, elapsed, "coal stage")
@@ -869,6 +901,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.position = max(earlier_position, self.position - self.backoff_limit)
         self.rescues += 1
         self.rescue_time = now
+        self.pre_backoff_position = old_position
         self.recover_phase = self.phase
         self._rebase(self.position)
         reason = "starved by closing, back-off %.3f -> %.3f" % (old_position, self.position)
