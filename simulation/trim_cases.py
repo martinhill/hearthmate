@@ -53,6 +53,9 @@ OCT24 = [(0, 22), (7.5, 150), (19.5, 300), (24, 309), (38, 315), (48, 317), (55,
 OVERSHOOT = [(0, 150), (5, 240), (12, 330), (16, 335), (24, 270), (40, 220)]
 # Closed by hand while the young fire is still climbing, which then sags
 EARLY_CLOSE = [(0, 22), (7.5, 150), (14, 235), (17, 240), (30, 200)]
+# 21 Dec 2026: cold start (38C), modest load peaks at 238C at 40 min under routine closing and
+# burns down into coals; must not yank the vent open by -0.25 to "rescue" exhausted fuel
+COLD_SHORT = [(0, 38), (13, 110), (20, 150), (38, 238), (45, 232), (65, 200)]
 
 CASES = [
     ("guard holding a closed vent, then burn-out: coals", OCT24, 85, (), "coals", 0),
@@ -60,13 +63,17 @@ CASES = [
     ("guard closing hard, fire sags soon after: back-off", OVERSHOOT, 40, (), None, 1),
     ("closed by hand before the peak, fire sags: back-off", EARLY_CLOSE, 30, [(14, 0.6)], None, 1),
 ]
+ADAPTIVE_ONLY_CASES = [
+    ("cold-start load peaks below target after routine close: no back-off", COLD_SHORT, 65, [(13, 0.24)], "stalled", 0),
+]
 
 
 def main():
     failed = 0
     total = 0
     for regulate in ("trim", "adaptive"):
-        for name, points, minutes, manual, phase, rescues in CASES:
+        cases = CASES + (ADAPTIVE_ONLY_CASES if regulate == "adaptive" else [])
+        for name, points, minutes, manual, phase, rescues in cases:
             ctl, phases = run(points, minutes, manual, regulate=regulate)
             ok = ctl.rescues >= rescues if rescues else ctl.rescues == 0
             ok = ok and (phase is None or ctl.phase == phase)
