@@ -103,6 +103,11 @@ class TemperatureTargetFunction(VentFunctionABC):
         regulate=None,
         cold_low=None,
         cold_ignition_temp=None,
+        cold_ignition_fast_temp=None,
+        ignition_fast_rise=None,
+        ignition_fast_slope=None,
+        ignition_fast_confirm=None,
+        cold_hold_temp=None,
         coals_margin=None,
         trim_band=None,
         dither=None,
@@ -174,9 +179,23 @@ class TemperatureTargetFunction(VentFunctionABC):
         # 0.26; simulation/vent_steps.py). On 18 Oct 2026 the lever's H read 0.35 by the encoder.
         self.early_position = setting(early_position, "TT_EARLY_POSITION", 0.25)
         # A post-reload low below this (degC) is a cold start: there the ignition rise passes
-        # long before the fire is established, so require cold_ignition_temp instead
+        # long before the fire is established, so require cold_ignition_temp (or the fast-path
+        # sustained climb above cold_ignition_fast_temp) instead
         self.cold_low = setting(cold_low, "TT_COLD_LOW", 60)
-        self.cold_ignition_temp = setting(cold_ignition_temp, "TT_COLD_IGNITION_TEMP", 150)
+        self.cold_ignition_temp = setting(cold_ignition_temp, "TT_COLD_IGNITION_TEMP", 140)
+        # Hybrid fast-path ignition: engage regulate (and early_position boost) earlier while the
+        # stove is still in the 100-160C airflow-boost sweet spot, once draft is established and
+        # the climb is brisk and sustained (rejecting brief kindling flashes).
+        self.cold_ignition_fast_temp = setting(
+            cold_ignition_fast_temp, "TT_COLD_IGNITION_FAST_TEMP", 100
+        )
+        self.ignition_fast_rise = setting(ignition_fast_rise, "TT_IGNITION_FAST_RISE", 15)
+        self.ignition_fast_slope = setting(ignition_fast_slope, "TT_IGNITION_FAST_SLOPE", 2.0)
+        self.ignition_fast_confirm = setting(ignition_fast_confirm, "TT_IGNITION_FAST_CONFIRM", 60)
+        # Guardrail for early cold-start ignition in adaptive mode: hold at early_position while
+        # filtered_temp < cold_hold_temp so the stove gets the 0.25 boost without closing further
+        # before the firebox is hot
+        self.cold_hold_temp = setting(cold_hold_temp, "TT_COLD_HOLD_TEMP", 140)
         # A fire that peaked within this of the target (degC) and burned down is in the coal
         # stage, not stalled (18 Oct 2026: a birch load peaking at 274C was reported stalled)
         self.coals_margin = setting(coals_margin, "TT_COALS_MARGIN", 50)
@@ -246,6 +265,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.rescue_time = None
         self.pre_backoff_position = None
         self.ignition_low = None
+        self.ignition_fast_timer = 0.0
         self.stall_low = None
         self.recover_phase = PHASE_REGULATE
         self.big_close_time = None  # last deliberate close (early, guard, manual)
@@ -304,6 +324,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         self._rebase(new_position)
         self.last_error = None  # avoid a proportional kick from the discontinuity
         self.confirm_timer = 0.0
+        self.ignition_fast_timer = 0.0
         if self.phase == PHASE_RECOVERING:
             self.phase = PHASE_REGULATE
             self.pre_backoff_position = None
@@ -356,6 +377,7 @@ class TemperatureTargetFunction(VentFunctionABC):
             "big_close_age": self._age(self.big_close_time),
             "recover_phase": self.recover_phase,
             "pre_backoff_position": rnd(self.pre_backoff_position, 4),
+            "ignition_fast_timer": round(self.ignition_fast_timer, 2),
         })
         return state
 
@@ -398,6 +420,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.big_close_time = self._time(state.get("big_close_age"))
         self.recover_phase = state.get("recover_phase", PHASE_REGULATE)
         self.pre_backoff_position = state.get("pre_backoff_position")
+        self.ignition_fast_timer = state.get("ignition_fast_timer", 0.0)
         self._actual_position = None
         self.spike_count = 0
         self.stale_warned = False
@@ -549,6 +572,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         old_phase = self.phase
         self.phase = phase
         self.confirm_timer = 0.0
+        self.ignition_fast_timer = 0.0
         if phase == PHASE_STALLED:
             self.stall_low = self.filtered_temp
         self._log_event("%s -> %s: %s" % (old_phase, phase, reason))
@@ -585,14 +609,42 @@ class TemperatureTargetFunction(VentFunctionABC):
             if self.ignition_low is None or temp < self.ignition_low:
                 self.ignition_low = temp
             # Rising too: on a hot stove the mark can be exceeded from the start, and the glass
-            # dips right after a reload (open door, cold logs) before the new load catches
+            # dips right after a reload (open door, cold logs) before the new load catches.
+            # Hybrid rule:
+            #   fast path: modest draft/rise floor + brisk sustained heating rate (confirms
+            #       active log pyrolysis and captures the 100-160C early-close airflow boost)
+            #   fallback:  higher temp/rise floor + gentle rising trend (for slow/damp loads)
+            slope_per_min = self.slope * 60
+            # Require the EMA itself to still be advancing meaningfully (not coasting past a
+            # kindling peak while the 120 s OLS slope unwinds)
+            step_rate = 0.0
+            if len(self.history) >= 2:
+                hdt = self.history[-1][0] - self.history[-2][0]
+                if hdt > 0:
+                    step_rate = (self.history[-1][1] - self.history[-2][1]) * 60.0 / hdt
+            actively_rising = step_rate >= self.ignition_fast_slope * 0.5
             if self.ignition_low < self.cold_low:
-                # Cold start: a 40C rise comes with the kindling, long before the logs burn
-                caught = rising and temp >= self.cold_ignition_temp
-            else:
-                caught = rising and (
-                    temp >= min(self.ignition_low, self.ignition_low_cap) + self.ignition_rise
+                fast_ok = (
+                    actively_rising
+                    and temp >= self.cold_ignition_fast_temp
+                    and slope_per_min >= self.ignition_fast_slope + 0.5
+                    and trend_per_min >= self.ignition_fast_slope
                 )
+                slow_ok = rising and temp >= self.cold_ignition_temp
+            else:
+                base_low = min(self.ignition_low, self.ignition_low_cap)
+                fast_ok = (
+                    actively_rising
+                    and temp >= base_low + self.ignition_fast_rise
+                    and slope_per_min >= self.ignition_fast_slope
+                )
+                slow_ok = rising and temp >= base_low + self.ignition_rise
+
+            if fast_ok:
+                self.ignition_fast_timer += dt
+            else:
+                self.ignition_fast_timer = 0.0
+            caught = slow_ok or (fast_ok and self.ignition_fast_timer >= self.ignition_fast_confirm)
             if caught or (not rising and not below):
                 self.last_error = error
                 self._set_phase(PHASE_REGULATE, elapsed, "logs caught" if caught else "near target")
@@ -735,7 +787,10 @@ class TemperatureTargetFunction(VentFunctionABC):
         Back-off uses the same deliberate-close rule as trim mode."""
         base_rate = 1.0 / self.time_range if self.time_range > 0 else 0.0
         if below:
-            if trend_per_min <= 0.0:
+            if temp < self.cold_hold_temp and self.position >= self.early_position:
+                # Hold at early_position after an early cold-start catch until the firebox is hot
+                rate_factor = 0.0
+            elif trend_per_min <= 0.0:
                 rate_factor = 0.0
             elif trend_per_min < self.climb_ref:
                 rate_factor = 0.25 + 0.5 * (trend_per_min / self.climb_ref)
