@@ -643,6 +643,131 @@ def test_hybrid_ignition_criteria():
     assert ctl3.ignition_fast_timer == 0.0
 
 
+def test_plateau_stall_detection():
+    # 1. Evening 21 Dec 2026 plateau: catches at ~14m, climbs to 190C by 27m, levels off 190-200C
+    #    until 48m, then poked and climbs to 281C -> must assert fire_stalled during the plateau
+    #    (with 0 back-offs), stay stalled through the slow 190->200C creep, recover cleanly to
+    #    regulate once rising >= stall_recovery_rise, and finish in coals.
+    points = [
+        (0, 115), (4, 101), (11, 105), (14, 130), (18, 170), (27, 190),
+        (38, 191), (48, 200), (50, 191), (56, 246), (65, 278), (78, 281), (90, 260),
+    ]
+    def trace_temp(t_s):
+        m = t_s / 60.0
+        for (m0, t0), (m1, t1) in zip(points, points[1:]):
+            if m <= m1:
+                return t0 + (t1 - t0) * (m - m0) / (m1 - m0)
+        return points[-1][1]
+
+    for regulate in ("adaptive", "trim", "predict"):
+        clock = Clock(0.0)
+        ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate=regulate)
+        ctl.start(0.0)
+        phases = []
+        stalled_at_45m = False
+        while clock.t <= 90 * 60:
+            ctl.update_temperature(trace_temp(clock.t))
+            if not phases or phases[-1][1] != ctl.phase:
+                phases.append((clock.t / 60.0, ctl.phase))
+            if abs(clock.t - 45 * 60) < 1e-6:
+                stalled_at_45m = ctl.fire_stalled
+            clock.t += 10
+        phase_names = [p for _, p in phases]
+        assert ctl.rescues == 0, f"[{regulate}] unexpected back-off on plateau: {ctl.rescues}"
+        assert stalled_at_45m, f"[{regulate}] fire_stalled should be True at 45m, phases={phases}"
+        assert phase_names == ["ignition", "regulate", "stalled", "regulate", "coals"], (
+            f"[{regulate}] unexpected phase sequence: {phases}"
+        )
+
+    # 2. Plateau near target (peak >= target - coals_margin, e.g. cruising at 280C with target
+    #    bumped to 310C) must NOT falsely stall
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    for _ in range(180):  # 30 min climb 120 -> 280C
+        ctl.update_temperature(120.0 + (280.0 - 120.0) * min(1.0, clock.t / (20 * 60)))
+        clock.t += 10
+    ctl.set_target(310)  # now below = True (280 < 285), but peaked_near_target = True (280 >= 260)
+    for _ in range(120):  # 20 min flat at 280C
+        ctl.update_temperature(280.0)
+        clock.t += 10
+    assert ctl.phase == PHASE_REGULATE and not ctl.fire_stalled, f"False stall near target: {ctl.phase}"
+
+    # 3. Brief plateau (< plateau_stall_time) followed by climb must NOT stall; nor before stall_min_time
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    # 0..5m catch 120->180C, 5..14m flat at 180C (still before stall_min_time=15m),
+    # 14..18m flat (only 3m after stall_min_time < 5m), 18..30m climbs to 300C
+    for _ in range(180):
+        m = clock.t / 60.0
+        if m <= 5:
+            t_val = 120.0 + 12.0 * m
+        elif m <= 18:
+            t_val = 180.0
+        else:
+            t_val = 180.0 + 10.0 * (m - 18.0)
+        ctl.update_temperature(t_val)
+        assert not ctl.fire_stalled, f"Premature stall at {m:.1f}m"
+        clock.t += 10
+
+    # 4. Pending back-off on active fall after a deliberate close is not preempted by plateau_timer
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    for _ in range(120):  # 20 min climb 120 -> 210C
+        ctl.update_temperature(120.0 + 90.0 * min(1.0, clock.t / (10 * 60)))
+        clock.t += 10
+    assert ctl.phase == PHASE_REGULATE
+    ctl.adjust(0.7)  # deliberate close resets plateau_timer and sets big_close_time
+    # Hold flat for 3.5 min (typical dead time), then fall at -2 C/min -> must back off
+    # (recovering), not be preempted into stalled while slope is already dropping
+    for _ in range(21):  # 210s flat
+        ctl.update_temperature(210.0)
+        clock.t += 10
+    assert ctl.phase == PHASE_REGULATE and ctl.plateau_timer > 0
+    t_val = 210.0
+    while ctl.phase == PHASE_REGULATE and clock.t < 3000:
+        t_val -= 2.0 / 6.0
+        ctl.update_temperature(t_val)
+        clock.t += 10
+    assert ctl.phase == PHASE_RECOVERING, f"Expected back-off (recovering), got {ctl.phase}"
+
+    # 5. plateau_timer persists across save_state / restore_state and defaults to 0.0 on older saves
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    for _ in range(120):  # 20 min: 0..8m climb 120->190, 8..20m flat at 190
+        m = clock.t / 60.0
+        ctl.update_temperature(120.0 + 70.0 * min(1.0, m / 8.0))
+        if ctl.plateau_timer >= 120:
+            break
+        clock.t += 10
+    assert ctl.phase == PHASE_REGULATE and ctl.plateau_timer >= 120
+    saved = ctl.save_state()
+    assert abs(saved["plateau_timer"] - ctl.plateau_timer) < 1e-2
+    ctl2 = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl2.restore_state(saved, 10.0)
+    assert abs(ctl2.plateau_timer - saved["plateau_timer"]) < 1e-6
+    saved_old = dict(saved)
+    saved_old.pop("plateau_timer")
+    ctl3 = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl3.restore_state(saved_old, 10.0)
+    assert ctl3.plateau_timer == 0.0
+
+    # 6. plateau_stall_time=0 disables plateau stall detection
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(
+        target=300, time_range=2700, time_func=clock, regulate="adaptive", plateau_stall_time=0
+    )
+    ctl.start(0.0)
+    for _ in range(300):  # 50 min: catches then flat at 190C forever
+        m = clock.t / 60.0
+        ctl.update_temperature(120.0 + 70.0 * min(1.0, m / 8.0))
+        clock.t += 10
+    assert ctl.phase == PHASE_REGULATE and not ctl.fire_stalled
+
+
 def main():
     tests = [
         test_airvent_single_turn_and_multiturn,
@@ -652,6 +777,7 @@ def main():
         test_temperature_target_bugs_fixed,
         test_vent_param_tuning_and_persistence,
         test_hybrid_ignition_criteria,
+        test_plateau_stall_detection,
     ]
     for fn in tests:
         fn()

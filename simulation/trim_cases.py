@@ -56,12 +56,16 @@ EARLY_CLOSE = [(0, 22), (7.5, 150), (14, 235), (17, 240), (30, 200)]
 # 21 Dec 2026: cold start (38C), modest load peaks at 238C at 40 min under routine closing and
 # burns down into coals; must not yank the vent open by -0.25 to "rescue" exhausted fuel
 COLD_SHORT = [(0, 38), (13, 110), (20, 150), (38, 238), (45, 232), (65, 200)]
+# 21 Dec 2026 evening: reload catches at 14 min, climbs to 190C by 27 min, then levels off at
+# 190-200C for 24 min; must flag fire_stalled without a false back-off
+PLATEAU_STALL = [(0, 115), (4, 101), (11, 105), (14, 130), (18, 170), (27, 190), (38, 191), (48, 200)]
 
 CASES = [
     ("guard holding a closed vent, then burn-out: coals", OCT24, 85, (), "coals", 0),
     ("closed by hand after the peak: coals", OCT24, 85, [(60, 0.75), (62, 1.0)], "coals", 0),
     ("guard closing hard, fire sags soon after: back-off", OVERSHOOT, 40, (), None, 1),
     ("closed by hand before the peak, fire sags: back-off", EARLY_CLOSE, 30, [(14, 0.6)], None, 1),
+    ("below-target plateau after ignition: stalled, no back-off", PLATEAU_STALL, 48, (), "stalled", 0),
 ]
 ADAPTIVE_ONLY_CASES = [
     ("cold-start load peaks below target after routine close: no back-off", COLD_SHORT, 65, [(13, 0.24)], "stalled", 0),

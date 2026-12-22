@@ -38,6 +38,7 @@ TT_REGULATE = "adaptive"
 # TT_IGNITION_FAST_RISE = 15
 # TT_IGNITION_FAST_SLOPE = 2.0
 # TT_IGNITION_FAST_CONFIRM = 60
+# TT_PLATEAU_STALL_TIME = 300
 # The other TT_* settings: docs_by_agents/TEMPERATURE_TARGET_MODE.md
 
 # --- Thermal camera and I2C --------------------------------------------------------------------
