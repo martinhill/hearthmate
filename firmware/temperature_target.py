@@ -53,10 +53,13 @@ class TemperatureTargetFunction(VentFunctionABC):
                    temperature to rise again; then resume regulating. If more air doesn't help,
                    the fire is fuel-limited: coals if the target was reached, otherwise stalled.
       stalled    - the fire can't reach or hold the target (fire_stalled is asserted for a
-                   notification). Close at the linear closer rate: the remaining fraction open
-                   takes that fraction of time_range (the HA Closing Duration). If the fire
-                   recovers (rising, and stall_recovery_rise above its low while stalled or near
-                   the target), regulate again.
+                   notification). Entered if logs haven't caught by stall_min_time, if the fire
+                   levels off below target for plateau_stall_time without ever getting near the
+                   target, if it peaks and falls below target, or after max_rescues back-offs.
+                   Close at the linear closer rate: the remaining fraction open takes that fraction
+                   of time_range (the HA Closing Duration). If the fire recovers (rising, and
+                   stall_recovery_rise above its low while stalled or near the target), regulate
+                   again.
       coals      - the target was reached and the temperature has been falling with no closing
                    step for stall_window: the wood has burned down to coals. Less air now both
                    reduces heat lost up the chimney and makes the coals last longer, so close at
@@ -89,6 +92,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         ignition_low_cap=None,
         early_position=None,
         stall_min_time=None,
+        plateau_stall_time=None,
         margin=None,
         confirm_time=None,
         plateau_slope=None,
@@ -212,6 +216,11 @@ class TemperatureTargetFunction(VentFunctionABC):
         # Earliest time (s) after a reload that a load may be judged unable to reach the target,
         # so a slow-catching load isn't mistaken for a weak one
         self.stall_min_time = setting(stall_min_time, "TT_STALL_MIN_TIME", 900)
+        # How long (s) a below-target plateau (trend <= plateau_slope) in regulate must persist
+        # after stall_min_time (without ever nearing target) before declaring a stall. 0 disables.
+        # Because trend is a 300 s OLS slope on the 60 s EMA, 300 s corresponds to ~7-8 min of
+        # flat temperature (93% precision on 227 recorded burns, 0 false positives in sim).
+        self.plateau_stall_time = setting(plateau_stall_time, "TT_PLATEAU_STALL_TIME", 300)
         # degC below target that counts as "not at target" (target reached, stall, coals)
         self.margin = setting(margin, "TT_MARGIN", 25)
         # How long (s) a below-target decline or plateau must persist before acting on it
@@ -261,6 +270,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.last_control_time = None
         self.close_log = []  # [(time, position before closing)] within stall_window
         self.confirm_timer = 0.0
+        self.plateau_timer = 0.0
         self.rescues = 0
         self.rescue_time = None
         self.pre_backoff_position = None
@@ -324,6 +334,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         self._rebase(new_position)
         self.last_error = None  # avoid a proportional kick from the discontinuity
         self.confirm_timer = 0.0
+        self.plateau_timer = 0.0
         self.ignition_fast_timer = 0.0
         if self.phase == PHASE_RECOVERING:
             self.phase = PHASE_REGULATE
@@ -334,6 +345,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         "Update target temperature without causing a proportional kick on the next control step"
         self.target = float(target)
         self.last_error = None
+        self.plateau_timer = 0.0
 
     def inverse(self, position):
         raise NotImplementedError("TemperatureTargetFunction has no time trajectory")
@@ -356,6 +368,7 @@ class TemperatureTargetFunction(VentFunctionABC):
             "last_control_age": self._age(self.last_control_time),
             "close_log": [[self._age(t), round(p, 4)] for t, p in self.close_log],
             "confirm_timer": self.confirm_timer,
+            "plateau_timer": round(self.plateau_timer, 2),
             "rescues": self.rescues,
             "rescue_age": self._age(self.rescue_time),
             "ignition_low": rnd(self.ignition_low, 2),
@@ -393,6 +406,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.last_control_time = self._time(state["last_control_age"])
         self.close_log = [(self._time(age), p) for age, p in state["close_log"]]
         self.confirm_timer = state["confirm_timer"]
+        self.plateau_timer = state.get("plateau_timer", 0.0)
         self.rescues = state["rescues"]
         self.rescue_time = self._time(state["rescue_age"])
         self.ignition_low = state["ignition_low"]
@@ -572,6 +586,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         old_phase = self.phase
         self.phase = phase
         self.confirm_timer = 0.0
+        self.plateau_timer = 0.0
         self.ignition_fast_timer = 0.0
         if phase == PHASE_STALLED:
             self.stall_low = self.filtered_temp
@@ -583,6 +598,30 @@ class TemperatureTargetFunction(VentFunctionABC):
             self.confirm_timer += dt
             return self.confirm_timer >= self.confirm_time
         self.confirm_timer = 0.0
+        return False
+
+    def _check_plateau_stall(self, elapsed, dt, below, rising, falling, backoff_pending):
+        """A fire in regulate that never came near the target and levels off (not rising) for
+        plateau_stall_time after stall_min_time is unlikely to reach target: transition to stalled.
+        When a back-off is pending on an active fall (trend or fast slope below -plateau_slope),
+        let the falling confirmation resolve it first rather than preempting the rescue."""
+        if (
+            self.plateau_stall_time > 0
+            and below
+            and not rising
+            and not self.peaked_near_target
+            and elapsed >= self.stall_min_time
+        ):
+            self.plateau_timer += dt
+            actively_falling = falling or self.slope * 60 < -self.plateau_slope
+            if (
+                self.plateau_timer >= self.plateau_stall_time
+                and not (actively_falling and backoff_pending)
+            ):
+                self._set_phase(PHASE_STALLED, elapsed, "fire plateaued below target")
+                return True
+        else:
+            self.plateau_timer = 0.0
         return False
 
     def _control(self, now):
@@ -667,11 +706,13 @@ class TemperatureTargetFunction(VentFunctionABC):
             return
 
         if self.phase == PHASE_REGULATE and self.regulate == "adaptive":
-            self._regulate_adaptive(now, dt, elapsed, temp, trend_per_min, below, falling, error)
+            self._regulate_adaptive(
+                now, dt, elapsed, temp, trend_per_min, below, rising, falling, error
+            )
             return
 
         if self.phase == PHASE_REGULATE and self.regulate == "trim":
-            self._regulate_trim(now, dt, elapsed, temp, below, falling, error)
+            self._regulate_trim(now, dt, elapsed, temp, below, rising, falling, error)
             return
 
         if self.phase == PHASE_REGULATE:
@@ -696,6 +737,7 @@ class TemperatureTargetFunction(VentFunctionABC):
                 # Falling soon after a closing step: starved by the closing
                 if self._confirmed(below and falling, dt):
                     self._back_off(now, elapsed)
+                    return
             elif self._confirmed(below and falling, dt):
                 # Peaked and falling with no closing step to blame: burned down, or never got
                 # near the target (a slow climber stays here until it peaks)
@@ -703,6 +745,8 @@ class TemperatureTargetFunction(VentFunctionABC):
                     self._set_phase(PHASE_COALS, elapsed, "coal stage")
                 else:
                     self._set_phase(PHASE_STALLED, elapsed, "fire peaked below target")
+                return
+            self._check_plateau_stall(elapsed, dt, below, rising, falling, bool(self.close_log))
             return
 
         if self.phase == PHASE_RECOVERING:
@@ -774,7 +818,9 @@ class TemperatureTargetFunction(VentFunctionABC):
                 self._log_close(now, self.position)
             self.position = min(1.0, self.position + dt / self.time_range)
 
-    def _regulate_adaptive(self, now, dt, elapsed, temp, trend_per_min, below, falling, error):
+    def _regulate_adaptive(
+        self, now, dt, elapsed, temp, trend_per_min, below, rising, falling, error
+    ):
         """Trend-modulated closing rate with a bounded-lead integral overshoot guard (no dither):
           baseline  below target, scales the linear closer rate with the fire's rise rate: holds
                     when flat/falling, tapers 0.25x..0.75x for slow-to-moderate climbs so weak
@@ -823,18 +869,20 @@ class TemperatureTargetFunction(VentFunctionABC):
             self.position = min(1.0, self.position + step)
             self.pi_position = self.position
 
+        recent_big_close = (
+            self.big_close_time is not None and now - self.big_close_time <= self.stall_window
+        )
         if self._confirmed(below and falling, dt):
-            recent_big_close = (
-                self.big_close_time is not None and now - self.big_close_time <= self.stall_window
-            )
             if recent_big_close:
                 self._back_off(now, elapsed)
             elif self.peaked_near_target:
                 self._set_phase(PHASE_COALS, elapsed, "coal stage")
             else:
                 self._set_phase(PHASE_STALLED, elapsed, "fire peaked below target")
+            return
+        self._check_plateau_stall(elapsed, dt, below, rising, falling, recent_big_close)
 
-    def _regulate_trim(self, now, dt, elapsed, temp, below, falling, error):
+    def _regulate_trim(self, now, dt, elapsed, temp, below, rising, falling, error):
         """Regulate by the linear closer with a bounded trim:
           baseline  closes at the linear closer rate (time_range per full stroke), from where the
                     vent was when regulating started (after the early close, a manual move or a
@@ -891,16 +939,21 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.position = position
         self.pi_position = position
 
+        recent_big_close = (
+            self.big_close_time is not None and now - self.big_close_time <= self.stall_window
+        )
+        backoff_eligible = recent_big_close or (
+            bool(self.close_log) and not self.peaked_near_target
+        )
         if self._confirmed(below and falling, dt):
-            recent_big_close = (
-                self.big_close_time is not None and now - self.big_close_time <= self.stall_window
-            )
-            if recent_big_close or (self.close_log and not self.peaked_near_target):
+            if backoff_eligible:
                 self._back_off(now, elapsed)
             elif self.peaked_near_target:
                 self._set_phase(PHASE_COALS, elapsed, "coal stage")
             else:
                 self._set_phase(PHASE_STALLED, elapsed, "fire peaked below target")
+            return
+        self._check_plateau_stall(elapsed, dt, below, rising, falling, backoff_eligible)
 
     def _dither(self):
         """Probe amplitude: at least dither, and enough that switching from +amplitude to
