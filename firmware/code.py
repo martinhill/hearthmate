@@ -74,6 +74,11 @@ MQTT_TIMEOUT: float = float(os.getenv("MQTT_TIMEOUT", "0.1"))
 STATUS_INTERVAL: int = 60
 MQTT_KEEP_ALIVE: int = int(os.getenv("MQTT_KEEP_ALIVE", 300))
 
+# Home Assistant's identity for this controller: its device and the unique_id of every entity. The
+# default, the hostname, contains the board's MAC address, so a replacement board needs the ID of
+# the old one here, or HA creates a second device with new entities.
+HA_DEVICE_ID: str = os.getenv("HA_DEVICE_ID") or wifi.radio.hostname
+
 logger = logging.getLogger(__name__)
 log_level = getattr(logging, os.getenv("LOG_LEVEL", "INFO"), logging.INFO)
 file_log_level = getattr(logging, os.getenv("FILE_LOG_LEVEL", "INFO"), logging.INFO)
@@ -617,7 +622,7 @@ if __name__ == "__main__":
     ha = HomeAssistant(
         machine,
         mqtt_topic,
-        wifi.radio.hostname,
+        HA_DEVICE_ID,
         measurement_buffer_interval=MEASUREMENT_BUFFER_INTERVAL,
     )
     discovery = ha.mqtt_discovery()
