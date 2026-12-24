@@ -128,25 +128,52 @@ in service.
    still turns. The `temp_control`, `reload` and `test_watchdog` commands on `burnie-bench/command`
    test the resume (see below).
 
-**Putting it in service.** With the old board powered off:
+**Putting it in service.** With the old board powered off, and the new one wired up and past
+`check`:
 
-1. `scripts/new_device.py settings --from reference/settings.toml --topic burnie --force`
-2. Set `CP_HOST` in `.env` to the new hostname.
-3. Install it, run `check`, then compare the encoder angle with the vent fully open and fully closed
-   with `OPEN_POSITION` and `CLOSED_POSITION`. They hold only while the magnet and linkage stay as
-   they were.
+1. Note the values set from Home Assistant, which a new board doesn't have: target, Closing
+   Duration, overshoot, closed extra steps, step parameters. The new board's first start on the
+   topic clears them:
+
+   ```bash
+   mosquitto_sub -h homeassistant -t burnie/controller/saved -C 1 -W 5
+   ```
+
+2. Change the topic in the board's own `settings.toml`, over WiFi. Don't use `new_device.py settings`
+   here: it rewrites the whole file from `--from`, including a calibration done on this board since.
+
+   ```bash
+   # CIRCUP_WEBWORKFLOW_PASSWORD (in .env) is the board's CIRCUITPY_WEB_API_PASSWORD
+   curl -fu ":$CIRCUP_WEBWORKFLOW_PASSWORD" http://$CP_HOST/fs/settings.toml \
+       -o reference/settings-board.toml
+   ```
+
+   In that file set `MQTT_TOPIC = "burnie"`, comment out `HA_DISCOVERY_PREFIX`, and set the values
+   from step 1 that have a setting (`VENT_OVERSHOOT`, `VENT_CLOSED_EXTRA_STEPS`, `TT_TARGET`,
+   `STEP_*`): without one they return to the default after a power cut. Then upload it and reload:
+
+   ```bash
+   curl -fu ":$CIRCUP_WEBWORKFLOW_PASSWORD" -T reference/settings-board.toml \
+       http://$CP_HOST/fs/settings.toml
+   mosquitto_pub -h homeassistant -t burnie-bench/command -m reload
+   ```
+
+3. Set `CP_HOST` in `.env` to the new hostname.
 4. Home Assistant shows the same "Burnie" device, with its entity names, history and dashboards, as
    long as `HA_DEVICE_ID` is the old board's (check with `grep HA_DEVICE_ID
    firmware/settings.toml.example`). It identifies the device and every entity; without it the
    firmware uses the hostname, which contains the MAC address, and Home Assistant creates a second
-   device. The template has the ID the stove uses, so step 1 sets it. Don't run two boards with the
-   same ID and discovery prefix.
-5. Check the values set from Home Assistant (step parameters, overshoot, closed extra steps): a new
-   board starts with those of `settings.toml`.
+   device. The template has the ID the stove uses, so the board already has it. Don't run two boards
+   with the same ID and discovery prefix.
+5. With the stove cold, open the vent fully from Home Assistant, then close it, and watch it. In the
+   other order, opening it after it was closed starts a burn (`AUTO_MODE`). If it doesn't reach the
+   ends, compare the encoder angle there with `OPEN_POSITION` and `CLOSED_POSITION`: they hold only
+   while the magnet and linkage stay as they were. The `test` command isn't for this: it turns the
+   motor 60° back and forth without regard to the ends of the travel.
 
-Tested on 24 Dec 2026 with CircuitPython 11.0.1 on a w.FL board with only the motor FeatherWing
-connected; the board in service runs 10.3.2. Not tested: the `flash` command, and the encoder,
-camera and TMP36 on the soldered board.
+Done on 24 Dec 2026 with CircuitPython 11.0.1 on a w.FL board and a soldered perf-board: no I2C
+errors at 100 or 400 kHz with everything connected, and a full open and close. The board it replaced
+ran 10.3.2. Not tested: the `flash` command, and a burn on the new board.
 
 ## Restarts during a burn
 
