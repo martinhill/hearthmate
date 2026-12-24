@@ -17,6 +17,8 @@ CircuitPython 10.3.x project for an automated wood stove air vent controller usi
   editor completion, circup and python-dotenv. Simulation/notebooks use `marimo/`, the service `service/`
 - Device upload: `scripts/deploy.sh` (`-n` shows what differs, `--libs` also installs
   `firmware/requirements.txt` with circup). It reloads the device once; a burn resumes after the reload (`firmware/burn_state.py`).
+- New or replacement board: `scripts/new_device.py` over USB serial (README, "Setting up a new
+  device"). Never give a second running board the stove's `MQTT_TOPIC`.
 - Controller state that must survive a soft reboot goes in `save_state()`/`restore_state()` of the
   vent functions; `simulation/restart.py` checks restarts in every phase. Restore fields added
   later with `state.get(key, default)`: a deploy mid-burn restores a state saved by the previous

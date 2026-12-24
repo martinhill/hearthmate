@@ -48,6 +48,7 @@ uv sync                 # editor environment: Blinka + CircuitPython libraries, 
   what differs, `--libs` also installs `firmware/requirements.txt`. After uploading it sends the reload
   command over MQTT (broker credentials in `~/.config/mosquitto_pub`) and reports whether the
   device resumed the burn; see below.
+- `scripts/new_device.py`: set up a new board over USB, and check its wiring; see below.
 - `scripts/tmux.sh`: watch the device log and state topics over MQTT (iTerm2: `tmux -CC`).
   Broker credentials go in `~/.config/mosquitto_sub`.
 - `simulation/`: stove models fitted to recorded burns and closed-loop tests of `temp_control`
@@ -55,6 +56,97 @@ uv sync                 # editor environment: Blinka + CircuitPython libraries, 
 - `service/`: the StoveLink service that records thermal frames and the device log to HDF5.
 - `scripts/bench_mlx90640.py`: benchmark the camera calculation and the I2C bus on the device
   (`device`, `bus`), or check the drivers against each other on the desktop (`check`).
+
+## Setting up a new device
+
+For a replacement or spare ESP32 Feather V2. The board has no native USB, so it never shows up as a
+CIRCUITPY drive: CircuitPython and `settings.toml` go over USB serial with
+`scripts/new_device.py`, and everything after that over WiFi with `scripts/deploy.sh`.
+`new_device.py` needs only `uv`. Every command interrupts the firmware, so don't use it on the board
+in service.
+
+1. **Antenna.** The w.FL version has no antenna of its own: connect one before anything else. Only
+   steps 2 to 4 work over USB alone; the libraries and firmware go over WiFi. Once it is on WiFi,
+   `info` shows the signal (−37 dBm on the bench with the antenna on).
+2. **Plug in USB** and look at the board. macOS has the driver; the port is
+   `/dev/cu.usbserial-*`, found by itself if it is the only one (otherwise `--port`).
+
+   ```bash
+   scripts/new_device.py info
+   ```
+
+   It prints the CircuitPython version, MAC, files, and the hostname
+   (`cpy-ather_esp32_v2-<mac>`) that `deploy.sh` needs.
+3. **CircuitPython**, if there is none or to change the version. This erases the board:
+
+   ```bash
+   scripts/new_device.py flash 10.3.2
+   ```
+
+4. **Settings.** Writes `settings.toml`: `firmware/settings.toml.example`, with the values from a
+   file that has the credentials and calibration (a copy of another board's `settings.toml`; keep
+   it out of the repo, e.g. in the ignored `reference/`):
+
+   ```bash
+   scripts/new_device.py settings --from reference/settings.toml --topic burnie-bench \
+       --set HA_DISCOVERY_PREFIX=hearthmate-bench
+   ```
+
+   **Two running boards must not share `MQTT_TOPIC`**: it is also the MQTT client ID, so they
+   would disconnect each other in turn, and both would obey the vent commands. The bench topic and
+   discovery prefix keep the new board away from the stove and out of Home Assistant. The board
+   restarts and joins WiFi; `info` then shows its address. On a board without the firmware, this
+   also writes a starter `code.py` that turns WiFi power saving off: with CircuitPython's default
+   the bare board stops answering within seconds, even with a strong signal, and `deploy.sh` hangs.
+5. **Libraries and firmware**, over WiFi. Set both variables: otherwise they come from `.env`,
+   which belongs to the board in service.
+
+   ```bash
+   export CP_HOST=cpy-ather_esp32_v2-<mac> HEARTHMATE_TOPIC=burnie-bench
+   scripts/deploy.sh --libs --no-reload
+   ```
+
+   It takes about a minute, and the firmware starts when `code.py`, the last file, arrives. If it
+   is interrupted, run it again: it uploads only what is missing.
+
+   **Don't press reset or unplug the board right after an upload, or carelessly while the firmware
+   runs.** A hard reset during a flash write leaves erased blocks (`0xFF`), also in files that
+   weren't being written. After one, `scripts/deploy.sh -n` shows whether a firmware file changed.
+6. **Wiring check.** Scans the I2C bus, then repeatedly reads the encoder, camera and motor
+   FeatherWing at 100 and 400 kHz, and samples the TMP36. It never moves the motor:
+
+   ```bash
+   scripts/new_device.py check
+   scripts/new_device.py check --absent camera encoder tmp36    # those aren't connected yet
+   ```
+
+   Any read error means a wiring or power problem. Run it with everything connected, for longer
+   (`--seconds 300`) after changing the wiring, and while moving the cables.
+7. **Firmware check.** `HEARTHMATE_TOPIC=burnie-bench scripts/tmux.sh`, or
+   `scripts/new_device.py log` for the serial console, should reach "Starting main loop". Without
+   an encoder the log says "using mock hardware": the vent is simulated, but a connected motor
+   still turns. The `temp_control`, `reload` and `test_watchdog` commands on `burnie-bench/command`
+   test the resume (see below).
+
+**Putting it in service.** With the old board powered off:
+
+1. `scripts/new_device.py settings --from reference/settings.toml --topic burnie --force`
+2. Set `CP_HOST` in `.env` to the new hostname.
+3. Install it, run `check`, then compare the encoder angle with the vent fully open and fully closed
+   with `OPEN_POSITION` and `CLOSED_POSITION`. They hold only while the magnet and linkage stay as
+   they were.
+4. Home Assistant shows the same "Burnie" device, with its entity names, history and dashboards, as
+   long as `HA_DEVICE_ID` is the old board's (check with `grep HA_DEVICE_ID
+   firmware/settings.toml.example`). It identifies the device and every entity; without it the
+   firmware uses the hostname, which contains the MAC address, and Home Assistant creates a second
+   device. The template has the ID the stove uses, so step 1 sets it. Don't run two boards with the
+   same ID and discovery prefix.
+5. Check the values set from Home Assistant (step parameters, overshoot, closed extra steps): a new
+   board starts with those of `settings.toml`.
+
+Tested on 24 Dec 2026 with CircuitPython 11.0.1 on a w.FL board with only the motor FeatherWing
+connected; the board in service runs 10.3.2. Not tested: the `flash` command, and the encoder,
+camera and TMP36 on the soldered board.
 
 ## Restarts during a burn
 
@@ -84,7 +176,7 @@ files in place. It is turned back on whenever the main loop exits, so a fixed up
 reloads code that crashed.
 
 `settings.toml` on the device holds WiFi, MQTT and web workflow credentials and isn't in the
-repo. Create it from `firmware/settings.toml.example`, which has every setting with the values
+repo. `scripts/new_device.py settings` creates it from `firmware/settings.toml.example`, which has every setting with the values
 the stove runs; `scripts/deploy.sh` warns when the device's copy lacks one of its keys.
 Firmware settings are read with `os.getenv` there, e.g. `AUTO_MODE`, `VENT_CLOSE_TIME`, the `TT_*` temperature control settings, `WIFI_POWER_MANAGEMENT` (`none` by default, `min`
 is the CircuitPython default), `AUTORELOAD` (`off` by default), `WATCHDOG_TIMEOUT` and
@@ -107,6 +199,11 @@ reads, which saves ~230 ms per thermal frame).
   at 400 kHz since 19 Oct 2026: watch whether these change.
 - TMP36 drifts down and then reads −35.8°C (the ADC floor, ~0 V) for minutes at a time
   (17 Oct 2026, 13:30–17:40): likely a loose supply or ground connection.
+- A hard reset or power cut during a flash write can damage files that weren't being written: on
+  24 Dec 2026 a reset over USB, most likely while the firmware wrote its log in `/logs`, erased the
+  end of `code.py` and the `/logs` directory on the new board (CircuitPython 11.0.1). It boots into a
+  syntax error after that. The board in service writes the same log: consider a file log level of
+  `ERROR`, or no file log, and run `scripts/deploy.sh -n` after a power cut.
 - Explicit indication in HA and LED when mock hardware is selected due to the I2C scan result
 - Detect a stalled or slipping motor and report it in HA: per-move position error is already
   published, but nothing acts on it, and nothing tracks slippage over a full open→closed travel
