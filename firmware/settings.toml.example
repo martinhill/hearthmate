@@ -14,6 +14,10 @@ MQTT_HOST = "homeassistant"
 MQTT_USER = "..."
 MQTT_PASSWORD = "..."
 MQTT_TOPIC = "burnie"
+# Identity in Home Assistant (device and entity unique_ids; letters, digits, _ and - only). Keep it
+# when replacing the board: this is the hostname of the board HA knows. Unset means this board's
+# own hostname, which HA would show as a new device.
+HA_DEVICE_ID = "cpy-ather_esp32_v2-142b2faf688c"
 # WIFI_SSID / WIFI_PASSWORD: for reconnects; fall back to the CIRCUITPY_WIFI_* values
 
 # --- Vent calibration (AS5600 raw angle; this install, measure with hw_test.py) ----------------
