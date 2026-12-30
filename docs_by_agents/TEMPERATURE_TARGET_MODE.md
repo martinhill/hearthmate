@@ -110,25 +110,28 @@ Runs once per accepted camera frame (≈10 s). The variables:
 |---|---|---|
 | `ignition` | Reload (vent opened fully) | Hold until the logs have caught: **fast path** (actively rising EMA plus brisk heating sustained for `TT_IGNITION_FAST_CONFIRM` — cold start `T ≥ TT_COLD_IGNITION_FAST_TEMP` with slope ≥ `TT_IGNITION_FAST_SLOPE + 0.5` and trend ≥ `TT_IGNITION_FAST_SLOPE`; warm reload `TT_IGNITION_FAST_RISE` above capped low with slope ≥ `TT_IGNITION_FAST_SLOPE`), **fallback** (rising and `TT_COLD_IGNITION_TEMP` on a cold start below `TT_COLD_LOW`, or `TT_IGNITION_RISE` above the post-reload low capped at `TT_IGNITION_LOW_CAP`), or level within `TT_MARGIN` of target |
 | `regulate` | Ignition complete | Close to `TT_EARLY_POSITION` if the logs caught; then the `TT_REGULATE` strategy: `adaptive` (default; trend-modulated baseline + bounded-lead overshoot guard), `trim` (linear closer + probed trim), or `predict` (close-only PI). All three only close (`trim` adds a small probe swing). |
-| `recovering` | Below `target − TT_MARGIN` and falling for `TT_CONFIRM_TIME`, within `TT_STALL_WINDOW` of a qualifying closing step (see strategies below) | Back off: re-open to where the vent was `TT_STALL_WINDOW` ago, at most `TT_BACKOFF_LIMIT`; wait up to `TT_RECOVERY_TIME` (bailing out early at `TT_RECOVERY_TIME / 2` if both trend and fast slope are still actively falling) |
-| `stalled` (**Fire Stalled** ON) | Logs haven't caught by `TT_STALL_MIN_TIME` and the temperature is level or falling; or in `regulate` after `TT_STALL_MIN_TIME` the fire levels off (`trend <= TT_PLATEAU_SLOPE`) for `TT_PLATEAU_STALL_TIME` without ever getting within `TT_COALS_MARGIN` of target; or the fire peaked and is falling without ever getting within `TT_COALS_MARGIN` of target; or starved again after `TT_MAX_RESCUES` back-offs | Close at the linear rate |
+| `recovering` | Below `target − TT_MARGIN` and falling for `TT_CONFIRM_TIME` within `TT_STALL_WINDOW` of a qualifying closing step; or a cool fire (`peak < TT_LOW_BACKOFF_TEMP`, vent closed past deadband) plateauing for `TT_PLATEAU_STALL_TIME` or falling in `regulate` (one low-temp back-off per burn) | Back off: re-open to where the vent was `TT_STALL_WINDOW` ago, at most `TT_BACKOFF_LIMIT`; wait up to `TT_RECOVERY_TIME` (bailing out early at `TT_RECOVERY_TIME / 2` if both trend and fast slope are still actively falling) |
+| `stalled` (**Fire Stalled** ON) | Logs haven't caught by `TT_STALL_MIN_TIME` and the temperature is level or falling; or in `regulate` after `TT_STALL_MIN_TIME` the fire levels off (`trend <= TT_PLATEAU_SLOPE`) for `TT_PLATEAU_STALL_TIME` without ever getting within `TT_COALS_MARGIN` of target (after a low-temp back-off if `peak < TT_LOW_BACKOFF_TEMP`); or the fire peaked and is falling without ever getting within `TT_COALS_MARGIN` of target; or starved again after `TT_MAX_RESCUES` back-offs | Close at the linear rate |
 | `coals` | Peaked within `TT_COALS_MARGIN` of target, then below `target − TT_MARGIN` and falling with no closing step to blame (see the strategies below); or a back-off didn't help | Close at the linear rate; never re-open |
 
 What happens next:
 
 - From `recovering`, if the temperature rises again (or reaches within `TT_MARGIN` of target),
   the controller resumes: back to `ignition` if the back-off happened during ignition and `T` is
-  still below target, otherwise back to `regulate`. If more air doesn't help — either
-  `TT_RECOVERY_TIME` expires or at `TT_RECOVERY_TIME / 2` (5 min) both the 300 s trend and 120 s
-  slope are still falling faster than `−TT_PLATEAU_SLOPE` — the fire is fuel-limited: the vent
-  immediately restores its pre-back-off position instead of crawling back closed, and transitions
-  to `coals` if the target was reached, otherwise `stalled`.
+  still below target, otherwise back to `regulate`. When entered from a low-temp plateau, recovery
+  requires a real breakout (trend ≥ 1.5°C/min sustained for `TT_CONFIRM_TIME`, or +15°C above the
+  rescue temperature while rising) so minor drift doesn't cancel the back-off prematurely. If more
+  air doesn't help — either `TT_RECOVERY_TIME` expires or at `TT_RECOVERY_TIME / 2` (5 min) both
+  the 300 s trend and 120 s slope are still falling faster than `−TT_PLATEAU_SLOPE` — the fire is
+  fuel-limited: the vent immediately restores its pre-back-off position instead of crawling back
+  closed, and transitions to `coals` if the target was reached, otherwise `stalled`.
 - From `stalled`, if the fire recovers, it goes back to `regulate`. Recovery means rising for
   `TT_CONFIRM_TIME`, and either `TT_STALL_RECOVERY_RISE` above its low while stalled or within
-  `TT_MARGIN` of target (e.g. after adjusting the logs or adding kindling). Below target,
-  `regulate` holds the vent, so the recovery isn't closed off. Closing steps made while stalled are
-  kept, so a relapse soon after gets a back-off, and a relapse with no response returns to
-  `stalled`.
+  `TT_MARGIN` of target (e.g. after adjusting the logs or adding kindling). Opening the vent by
+  at least `0.15` manually while stalled also returns immediately to `regulate` so the controller
+  cooperates with a manual rescue instead of closing against it. Below target, `regulate` holds the
+  vent while flat, so the recovery isn't closed off. Closing steps made while stalled are kept, so
+  a relapse soon after gets a back-off, and a relapse with no response returns to `stalled`.
 - A reload is always signalled by opening the vent fully. A partial opening only adjusts airflow
   for the existing logs and doesn't restart the burn.
 
@@ -153,8 +156,8 @@ Each update computes two candidate closing steps and takes the larger, capped at
   | Condition | `rate_factor` | Rationale |
   |---|---|---|
   | Below target (`T < target − TT_MARGIN`), `T < TT_COLD_HOLD_TEMP` (140°C), and `u ≥ TT_EARLY_POSITION` (0.25) | `0.0` | Cold-hold guardrail: after a cold-start fast-path catch (~100°C) closes to 0.25 for the airflow boost, hold there until the firebox is hot |
-  | Below target and `trend_per_min ≤ 0` | `0.0` | Hold the vent when the fire is flat or sagging instead of piling on closing steps |
-  | Below target and `0 < trend_per_min < TT_CLIMB_REF` (2.0°C/min) | `0.25 + 0.5 · (trend_per_min / TT_CLIMB_REF)` (`0.25×..0.75×`) | Slow-to-moderate climb: closes steadily so slow climbers don't stall wide open, while going gently on weak fires |
+  | Below target and `trend_per_min ≤ TT_PLATEAU_SLOPE` (0.5°C/min) | `0.0` | Halt closing as soon as the climb flattens into the plateau band instead of continuing to starve a slow load |
+  | Below target and `TT_PLATEAU_SLOPE < trend_per_min < TT_CLIMB_REF` (2.0°C/min) | `0.25 + 0.5 · (trend_per_min − TT_PLATEAU_SLOPE) / (TT_CLIMB_REF − TT_PLATEAU_SLOPE)` (`0.25×..0.75×`) | Slow-to-moderate climb: closes steadily so slow climbers don't stall wide open, while going gently on weak fires |
   | Below target, `trend_per_min ≥ TT_CLIMB_REF`, `T < 200°C`, and `u < 0.4` | `1.0` | Excess-air regime: below 200°C from mostly open, closing at the full linear rate speeds up combustion |
   | Below target, `trend_per_min ≥ TT_CLIMB_REF` (otherwise) | `0.75` | Above 200°C or already past 40% closed: ease in smoothly toward the target |
   | Near or above target (`T ≥ target − TT_MARGIN`) and `trend_per_min ≥ −TT_PLATEAU_SLOPE` | `1.0` | Close at the full linear rate while holding or climbing at target |
@@ -376,7 +379,8 @@ unchanged; `TemperatureTargetFunction` replaces `LinearVentFunction`.
 | `TT_PROBE_DELAY` | 60 | `trim`: response delay skipped before measuring a period's rise rate, s |
 | `TT_TRIM_THRESHOLD` | 0.5 | `trim`: rise rate effect (°C/min) of one dither that moves the trim |
 | `TT_STALL_MIN_TIME` | 900 | Earliest "logs haven't caught" or plateau stall, s |
-| `TT_PLATEAU_STALL_TIME` | 300 | Below-target plateau duration in `regulate` before declaring a stall, s (0 disables) |
+| `TT_PLATEAU_STALL_TIME` | 300 | Below-target plateau duration in `regulate` before backing off / declaring a stall, s (0 disables) |
+| `TT_LOW_BACKOFF_TEMP` | 210 | Peak temperature ceiling (°C) for one automatic low-temp back-off on a plateau or decline in `regulate` (0 disables) |
 | `TT_STALL_RECOVERY_RISE` | 20 | °C above the low while stalled, rising, to regulate again |
 | `TT_STALL_WINDOW` | 1200 | Decline within this long of a closing step is a stall, s |
 | `TT_BACKOFF_LIMIT` | 0.25 | Max re-opening per back-off |
