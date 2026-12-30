@@ -23,6 +23,21 @@ mqtt:
     # Topic to publish thermal camera RGB images for Home Assistant
     output: burnie/thermal_camera
 
+    # Optional: ESP32-S3 optical/NIR camera sidecar binary packet topic (--camera-topic)
+    # Leave commented out for thermal-only setups
+    # camera_input: burnie/stovelink_cam
+
+    # Optional: Home Assistant MQTT camera preview topic (--camera-preview-topic)
+    # camera_preview: burnie/optical_camera/preview
+
+    # Optional: JSON diagnostics topic for exposure/gain/flicker/ROI (--camera-diagnostic-topic)
+    # camera_diagnostic: burnie/optical_camera/state
+
+# Optional Camera Sidecar Preview Configuration
+# camera:
+#   # Preview mode: 'side_by_side' (64x24 mean + flicker), 'mean' (32x24), or 'flicker' (32x24)
+#   preview_mode: side_by_side
+
 # Data Storage Configuration
 storage:
   # Path to HDF5 file for storing thermal frames and metadata

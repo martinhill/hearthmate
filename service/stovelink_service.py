@@ -111,6 +111,127 @@ class StoveLinkDecoder:
         }
 
 
+class StoveLinkCamDecoder:
+    """
+    Decoder for StoveLink optical/NIR camera sidecar binary packets (SLCM v1).
+
+    Packet structure (Little-Endian, 3124 bytes for 32x24 grid):
+    - Header (52 bytes): magic("SLCM"), version(1), flags, header_size(52),
+      sequence_id, timestamp_ms, burst_duration_ms, aec_value, agc_gain_raw,
+      burst_frames, xclk_mhz_x10, roi_x/y/w/h, src_w/h, out_w/h, agc_gain_x100,
+      rgb_bands[9], sensor_yavg, reserved.
+    - Body (3072 bytes):
+      - mean_frame: 768 x uint16 in 0.01 intensity units (0.00..255.00)
+      - std_frame:  768 x uint16 in 0.01 intensity units (0.00..255.00)
+    """
+
+    MAGIC = b"SLCM"
+    PROTOCOL_VERSION = 1
+    HEADER_FORMAT = "<4sBBHIIHHBBHHHHHHHBBH9BBH"
+    HEADER_SIZE = struct.calcsize(HEADER_FORMAT)  # 52 bytes
+    GRID_WIDTH = 32
+    GRID_HEIGHT = 24
+    GRID_PIXELS = GRID_WIDTH * GRID_HEIGHT  # 768
+    PACKET_SIZE = HEADER_SIZE + GRID_PIXELS * 2 * 2  # 3124 bytes
+
+    FLAG_RGB565 = 1 << 0
+    FLAG_AEC_ENABLED = 1 << 1
+    FLAG_AGC_ENABLED = 1 << 2
+    FLAG_AWB_ENABLED = 1 << 3
+    FLAG_HAS_RGB_BANDS = 1 << 4
+
+    def decode_packet(self, packet: bytes) -> dict:
+        """
+        Decode a StoveLink camera sidecar binary packet.
+
+        Args:
+            packet: Binary packet bytes (3124 bytes for SLCM v1)
+
+        Returns:
+            dict: Decoded camera burst frames and exposure/ROI metadata
+
+        Raises:
+            ValueError: If packet magic, version, dimensions, or size are invalid
+        """
+        if len(packet) < self.HEADER_SIZE:
+            raise ValueError(
+                f"Camera packet too short: {len(packet)} bytes (need at least {self.HEADER_SIZE})"
+            )
+
+        fields = struct.unpack(self.HEADER_FORMAT, packet[: self.HEADER_SIZE])
+        (
+            magic,
+            version,
+            flags,
+            header_size,
+            seq_id,
+            timestamp_ms,
+            burst_duration_ms,
+            aec_value,
+            agc_gain_raw,
+            burst_frames,
+            xclk_mhz_x10,
+            roi_x,
+            roi_y,
+            roi_w,
+            roi_h,
+            src_width,
+            src_height,
+            out_width,
+            out_height,
+            agc_gain_x100,
+        ) = fields[:20]
+        rgb_bands_raw = fields[20:29]
+        sensor_yavg = fields[29]
+
+        if magic != self.MAGIC:
+            raise ValueError(f"Invalid camera packet magic: {magic!r} (expected {self.MAGIC!r})")
+        if version != self.PROTOCOL_VERSION:
+            raise ValueError(
+                f"Unsupported camera packet version: {version} (expected {self.PROTOCOL_VERSION})"
+            )
+        if header_size != self.HEADER_SIZE:
+            raise ValueError(
+                f"Unexpected camera packet header size: {header_size} (expected {self.HEADER_SIZE})"
+            )
+        if (out_width, out_height) != (self.GRID_WIDTH, self.GRID_HEIGHT):
+            raise ValueError(
+                f"Unsupported camera grid size: {out_width}x{out_height} "
+                f"(expected {self.GRID_WIDTH}x{self.GRID_HEIGHT})"
+            )
+        if len(packet) != self.PACKET_SIZE:
+            raise ValueError(
+                f"Invalid camera packet size: {len(packet)} bytes (expected {self.PACKET_SIZE})"
+            )
+
+        body = packet[self.HEADER_SIZE :]
+        raw_values = np.frombuffer(body, dtype="<u2")
+        mean_frame = (
+            raw_values[: self.GRID_PIXELS].astype(np.float32) / 100.0
+        ).reshape(self.GRID_HEIGHT, self.GRID_WIDTH)
+        std_frame = (
+            raw_values[self.GRID_PIXELS :].astype(np.float32) / 100.0
+        ).reshape(self.GRID_HEIGHT, self.GRID_WIDTH)
+
+        return {
+            "sequence_id": seq_id,
+            "timestamp_ms": timestamp_ms,
+            "burst_duration_ms": burst_duration_ms,
+            "burst_frames": burst_frames,
+            "aec_value": aec_value,
+            "agc_gain_raw": agc_gain_raw,
+            "agc_gain": round(agc_gain_x100 / 100.0, 2),
+            "sensor_yavg": sensor_yavg,
+            "xclk_mhz": round(xclk_mhz_x10 / 10.0, 1),
+            "flags": flags,
+            "roi": np.array([roi_x, roi_y, roi_w, roi_h], dtype=np.uint16),
+            "src_size": (src_width, src_height),
+            "rgb_bands": np.array(rgb_bands_raw, dtype=np.uint8).reshape(3, 3),
+            "mean_frame": mean_frame,
+            "std_frame": std_frame,
+        }
+
+
 class ThermalImageGenerator:
     """
     Generates RGB images from thermal frames using ironbow colormap.
@@ -269,6 +390,64 @@ class ThermalImageGenerator:
         return base64.b64encode(bmp_data).decode("ascii")
 
 
+class CameraImageGenerator:
+    """
+    Generates Home Assistant MQTT preview BMP images from camera sidecar
+    32x24 mean intensity and temporal flicker (std) frames.
+
+    Unlike MLX90640 frames, OV2640 optical frames are already left-to-right,
+    so no horizontal flip is applied.
+    """
+
+    VALID_MODES = ("side_by_side", "mean", "flicker")
+
+    def __init__(self, width: int = 32, height: int = 24, flicker_min_scale: float = 5.0):
+        self.width = width
+        self.height = height
+        self.flicker_min_scale = flicker_min_scale
+        self._encoder = ThermalImageGenerator(width=width, height=height)
+
+    def mean_to_rgb(self, mean_frame: np.ndarray) -> np.ndarray:
+        """Render 0..255 luminance mean frame as RGB grayscale."""
+        gray = np.clip(mean_frame, 0.0, 255.0).astype(np.uint8)
+        return np.stack([gray, gray, gray], axis=-1)
+
+    def flicker_to_rgb(self, std_frame: np.ndarray) -> np.ndarray:
+        """Render per-pixel temporal std (flicker) using the ironbow colormap."""
+        peak = max(float(np.max(std_frame)), self.flicker_min_scale)
+        normalized = np.clip(std_frame / peak, 0.0, 1.0)
+        return self._encoder._ironbow_colormap(normalized)
+
+    def frames_to_rgb(
+        self, mean_frame: np.ndarray, std_frame: np.ndarray, mode: str = "side_by_side"
+    ) -> np.ndarray:
+        """
+        Combine mean and flicker frames into an RGB preview array.
+
+        Args:
+            mean_frame: 24x32 float32 mean luminance (0..255)
+            std_frame: 24x32 float32 temporal std / flicker (0..255)
+            mode: 'side_by_side' (24x64), 'mean' (24x32), or 'flicker' (24x32)
+        """
+        if mode == "mean":
+            return self.mean_to_rgb(mean_frame)
+        if mode == "flicker":
+            return self.flicker_to_rgb(std_frame)
+        if mode == "side_by_side":
+            return np.concatenate(
+                [self.mean_to_rgb(mean_frame), self.flicker_to_rgb(std_frame)], axis=1
+            )
+        raise ValueError(f"Unsupported camera preview mode: {mode!r}")
+
+    def get_base64_image(
+        self, mean_frame: np.ndarray, std_frame: np.ndarray, mode: str = "side_by_side"
+    ) -> str:
+        """Return base64-encoded BMP preview for Home Assistant MQTT camera."""
+        rgb_data = self.frames_to_rgb(mean_frame, std_frame, mode=mode)
+        bmp_data = self._encoder.encode_bmp(rgb_data)
+        return base64.b64encode(bmp_data).decode("ascii")
+
+
 class HDF5Storage:
     """
     Handles HDF5 storage of thermal camera data with automatic file rotation.
@@ -298,6 +477,30 @@ class HDF5Storage:
         "tmp36_temps": "tmp36_temperature",
         "combustion_times": "combustion_time",
     }
+    # Optional /optical group datasets -> (decoded camera packet key, trailing shape, dtype)
+    OPTICAL_GROUP = "optical"
+    OPTICAL_DATASETS = {
+        "mean_frames": ("mean_frame", (24, 32), np.float32),
+        "std_frames": ("std_frame", (24, 32), np.float32),
+        "sequence_ids": ("sequence_id", (), np.uint32),
+        "timestamps_ms": ("timestamp_ms", (), np.uint32),
+        "received_unix_s": ("received_unix_s", (), np.float64),
+        "burst_durations_ms": ("burst_duration_ms", (), np.uint16),
+        "burst_frames": ("burst_frames", (), np.uint8),
+        "aec_values": ("aec_value", (), np.uint16),
+        "agc_gains_raw": ("agc_gain_raw", (), np.uint8),
+        "agc_gains": ("agc_gain", (), np.float32),
+        "sensor_yavg": ("sensor_yavg", (), np.uint8),
+        "xclk_mhz": ("xclk_mhz", (), np.float32),
+        "flags": ("flags", (), np.uint8),
+        "roi": ("roi", (4,), np.uint16),
+        "rgb_bands": ("rgb_bands", (3, 3), np.uint8),
+        "thermal_index": ("thermal_index", (), np.int32),
+        "thermal_sequence_ids": ("thermal_sequence_id", (), np.int64),
+        "thermal_combustion_times": ("thermal_combustion_time", (), np.int32),
+        "thermal_vent_positions": ("thermal_vent_position", (), np.float32),
+        "thermal_dt_s": ("thermal_dt_s", (), np.float32),
+    }
     # Packets kept while the file can't be written: an hour at one frame per 10 s
     MAX_PENDING = 360
     # No burn lasts longer than this before reducing to ash: past it the cycle is over even
@@ -309,16 +512,24 @@ class HDF5Storage:
     # With no pixel above this temperature a mature burn is down to coals: the rest is idle
     TEMP_THRESHOLD = 100.0  # °C
 
-    def __init__(self, base_dir: str, initial_filename: str = "current_cycle.h5"):
+    def __init__(
+        self,
+        base_dir: str,
+        initial_filename: str = "current_cycle.h5",
+        enable_optical: bool = False,
+    ):
         self.base_dir = Path(base_dir)
         # Ensure base directory exists
         self.base_dir.mkdir(parents=True, exist_ok=True)
         # Initial file is in the base directory
         self.initial_filename = initial_filename
         self.current_filename = str(self.base_dir / initial_filename)
+        self.enable_optical = enable_optical
         self.is_open = False
-        self.pending: list = []  # packets not yet written
+        self.pending: list = []  # thermal packets not yet written
+        self.pending_camera: list = []  # optical camera packets not yet written
         self.pending_log: list = []  # log lines not yet written
+        self.thermal_frame_count: int = 0
         self.last_combustion_time: Optional[int] = None
         # Device idle (burn timer at zero across consecutive packets): frames are paused
         self.idle = False
@@ -358,6 +569,19 @@ class HDF5Storage:
         self.pending_log = []
         return True
 
+    def _ensure_optical_datasets(self, file: h5py.File):
+        """Create the /optical group and its chunked unlimited datasets if absent."""
+        group = file.require_group(self.OPTICAL_GROUP)
+        for name, (_, trailing_shape, dtype) in self.OPTICAL_DATASETS.items():
+            if name not in group:
+                group.create_dataset(
+                    name,
+                    shape=(0, *trailing_shape),
+                    maxshape=(None, *trailing_shape),
+                    dtype=dtype,
+                    chunks=True,
+                )
+
     def open(self, filename: Optional[str] = None):
         """Create the HDF5 file and its datasets if needed, and start storing to it."""
         if filename:
@@ -383,20 +607,35 @@ class HDF5Storage:
                     file.create_dataset(
                         name, shape=(0,), maxshape=(None,), dtype=dtype, chunks=True
                     )
+            self.thermal_frame_count = int(file["mlx90640_frames"].shape[0])
+            if self.enable_optical:
+                self._ensure_optical_datasets(file)
         self.is_open = True
 
     def store_packet(self, decoded_packet: dict):
-        """Store a decoded packet in HDF5."""
+        """Store a decoded thermal packet in HDF5."""
         if not self.is_open:
             raise RuntimeError("HDF5 file not opened")
         self.pending.append(decoded_packet)
         if len(self.pending) > self.MAX_PENDING:
             self.pending.pop(0)
             logger.error("HDF5 file unwritable for too long: dropping the oldest frame")
+        else:
+            self.thermal_frame_count += 1
         self._write_pending()
 
+    def store_camera_packet(self, decoded_packet: dict):
+        """Store a decoded optical/NIR camera packet in the /optical group of the active HDF5."""
+        if not self.is_open:
+            raise RuntimeError("HDF5 file not opened")
+        self.pending_camera.append(decoded_packet)
+        if len(self.pending_camera) > self.MAX_PENDING:
+            self.pending_camera.pop(0)
+            logger.error("HDF5 file unwritable for too long: dropping the oldest camera frame")
+        self._write_pending_camera()
+
     def _write_pending(self) -> bool:
-        """Append the pending packets; on failure keep them for the next attempt."""
+        """Append the pending thermal packets; on failure keep them for the next attempt."""
         if not self.pending:
             return True
         try:
@@ -410,6 +649,7 @@ class HDF5Storage:
                 for i, packet in enumerate(self.pending):
                     for name, key in self.DATASETS.items():
                         file[name][size + i] = packet[key]
+                self.thermal_frame_count = size + count
         except OSError as e:
             logger.warning(
                 f"Could not write {self.current_filename} ({len(self.pending)} frames "
@@ -419,10 +659,35 @@ class HDF5Storage:
         self.pending = []
         return True
 
+    def _write_pending_camera(self) -> bool:
+        """Append pending optical camera packets to /optical; retry on failure."""
+        if not self.pending_camera:
+            return True
+        try:
+            with h5py.File(self.current_filename, "a") as file:
+                self._ensure_optical_datasets(file)
+                group = file[self.OPTICAL_GROUP]
+                size = group["mean_frames"].shape[0]
+                count = len(self.pending_camera)
+                for name in self.OPTICAL_DATASETS:
+                    group[name].resize(size + count, axis=0)
+                for i, packet in enumerate(self.pending_camera):
+                    for name, (key, _, _) in self.OPTICAL_DATASETS.items():
+                        group[name][size + i] = packet[key]
+        except OSError as e:
+            logger.warning(
+                f"Could not write optical frames to {self.current_filename} "
+                f"({len(self.pending_camera)} frames pending), will retry: {e}"
+            )
+            return False
+        self.pending_camera = []
+        return True
+
     def close(self):
         """Write anything pending and stop storing to the current file."""
         if self.is_open:
             self._write_pending()
+            self._write_pending_camera()
         self._write_pending_log()
         self.is_open = False
 
@@ -499,6 +764,7 @@ class HDF5Storage:
 
         # Next file uses the temporary name in base directory
         self.current_filename = str(self.base_dir / self.initial_filename)
+        self.thermal_frame_count = 0
         if reopen:
             self.open()
         else:
@@ -618,7 +884,17 @@ class StoveLinkService:
         log_topic: Optional[str] = None,
         log_exclude: Optional[str] = DEFAULT_LOG_EXCLUDE,
         log_hold_seconds: float = 30.0,
+        camera_topic: Optional[str] = None,
+        camera_preview_topic: Optional[str] = None,
+        camera_preview_mode: str = "side_by_side",
+        camera_diagnostic_topic: Optional[str] = None,
     ):
+        if camera_preview_mode not in CameraImageGenerator.VALID_MODES:
+            raise ValueError(
+                f"Invalid camera_preview_mode: {camera_preview_mode!r} "
+                f"(expected one of {CameraImageGenerator.VALID_MODES})"
+            )
+
         self.mqtt_host = mqtt_host
         self.mqtt_port = mqtt_port
         self.input_topic = input_topic
@@ -628,17 +904,24 @@ class StoveLinkService:
         self.log_topic = log_topic
         self.log_exclude = re.compile(log_exclude) if log_exclude else None
         self.log_hold_seconds = log_hold_seconds
+        self.camera_topic = camera_topic
+        self.camera_preview_topic = camera_preview_topic
+        self.camera_preview_mode = camera_preview_mode
+        self.camera_diagnostic_topic = camera_diagnostic_topic
         # Device log lines waiting for the next packet: (monotonic time, wall time, text)
         self.pending_log = []
         self.username = username
         self.password = password
 
         self.decoder = StoveLinkDecoder()
+        self.camera_decoder = StoveLinkCamDecoder() if camera_topic else None
         self.dynamic_image_generator = ThermalImageGenerator()
         self.static_image_generator = ThermalImageGenerator(
             min_temp=static_min_temp, max_temp=static_max_temp
         )
-        self.storage = HDF5Storage(hdf5_dir)
+        self.camera_image_generator = CameraImageGenerator() if camera_topic else None
+        self.storage = HDF5Storage(hdf5_dir, enable_optical=bool(camera_topic))
+        self._last_thermal_state: Optional[dict] = None
 
         self.mqtt_client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2)
         if username and password:
@@ -665,6 +948,7 @@ class StoveLinkService:
         )
 
         self.packet_count = 0
+        self.camera_packet_count = 0
 
     def start(self):
         """Start the service."""
@@ -693,6 +977,9 @@ class StoveLinkService:
             if self.log_topic:
                 client.subscribe(self.log_topic)
                 logger.info(f"Subscribed to log topic: {self.log_topic}")
+            if self.camera_topic:
+                client.subscribe(self.camera_topic)
+                logger.info(f"Subscribed to camera topic: {self.camera_topic}")
         else:
             logger.error(f"Failed to connect to MQTT broker: {reason_code}")
 
@@ -705,35 +992,41 @@ class StoveLinkService:
         if self.log_topic and message.topic == self.log_topic:
             self._on_log_message(message.payload)
             return
+        if self.camera_topic and message.topic == self.camera_topic:
+            self._on_camera_message(client, message.payload)
+            return
         try:
             # Decode packet
+            received_unix_s = time.time()
             decoded = self.decoder.decode_packet(message.payload)
             self.packet_count += 1
 
             logger.info(f"Processed packet #{self.packet_count} (seq: {decoded['sequence_id']})")
 
-            # Idle is judged before the cycle state updates: the burn timer at zero for two
-            # consecutive packets means the device sits between burns
-            idle = (
-                decoded["combustion_time"] == 0
-                and self.storage.last_combustion_time == 0
-            )
-
             # A combustion time reset - or the timer counting again after idle - starts the
             # next cycle: archives the current file, or reopens writing after an ended cycle
-            self.storage.check_rotation(decoded["combustion_time"])
+            if self.storage.check_rotation(decoded["combustion_time"]):
+                self._last_thermal_state = None
 
             if self.storage.is_recording:
                 # Store in HDF5, then file the log lines that preceded this frame with its
                 # cycle
                 self.storage.store_packet(decoded)
+                self._last_thermal_state = {
+                    "index": self.storage.thermal_frame_count - 1,
+                    "sequence_id": int(decoded["sequence_id"]),
+                    "combustion_time": int(decoded["combustion_time"]),
+                    "vent_position": float(decoded["vent_position"]),
+                    "received_unix_s": received_unix_s,
+                }
                 self._flush_log(decoded)
                 # A burn that is over ends the cycle: archive the file and stop writing until
                 # the next combustion time reset. The final frame is stored first, so the
                 # archive records the state the burn ended in.
-                self.storage.check_end_of_burn(
+                if self.storage.check_end_of_burn(
                     decoded["combustion_time"], decoded["thermal_frame"]
-                )
+                ):
+                    self._last_thermal_state = None
             elif self.storage.is_open:
                 # The device idles between burns: frames are paused, and held log lines wait
                 # for the next recorded packet so the reload still files with the cycle it
@@ -766,6 +1059,76 @@ class StoveLinkService:
 
         except Exception as e:
             logger.error(f"Error processing message: {e}")
+
+    def _on_camera_message(self, client, payload: bytes):
+        """Decode an optical/NIR camera sidecar packet, store if recording, and publish preview."""
+        try:
+            received_unix_s = time.time()
+            decoded = self.camera_decoder.decode_packet(payload)
+            self.camera_packet_count += 1
+
+            # Attach wall-clock arrival time and latest thermal frame alignment metadata
+            thermal = self._last_thermal_state
+            decoded["received_unix_s"] = received_unix_s
+            if thermal is not None:
+                decoded["thermal_index"] = thermal["index"]
+                decoded["thermal_sequence_id"] = thermal["sequence_id"]
+                decoded["thermal_combustion_time"] = thermal["combustion_time"]
+                decoded["thermal_vent_position"] = thermal["vent_position"]
+                decoded["thermal_dt_s"] = float(received_unix_s - thermal["received_unix_s"])
+            else:
+                decoded["thermal_index"] = -1
+                decoded["thermal_sequence_id"] = -1
+                decoded["thermal_combustion_time"] = -1
+                decoded["thermal_vent_position"] = float("nan")
+                decoded["thermal_dt_s"] = float("nan")
+
+            logger.info(
+                f"Processed camera packet #{self.camera_packet_count} "
+                f"(seq: {decoded['sequence_id']}, aec: {decoded['aec_value']}, "
+                f"gain: {decoded['agc_gain']:.2f}x, thermal_idx: {decoded['thermal_index']})"
+            )
+
+            if self.storage.is_recording:
+                self.storage.store_camera_packet(decoded)
+
+            if self.camera_preview_topic:
+                preview_b64 = self.camera_image_generator.get_base64_image(
+                    decoded["mean_frame"],
+                    decoded["std_frame"],
+                    mode=self.camera_preview_mode,
+                )
+                client.publish(self.camera_preview_topic, preview_b64, qos=0, retain=False)
+
+            if self.camera_diagnostic_topic:
+                diagnostics = {
+                    "sequence_id": decoded["sequence_id"],
+                    "timestamp_ms": decoded["timestamp_ms"],
+                    "burst_duration_ms": decoded["burst_duration_ms"],
+                    "burst_frames": decoded["burst_frames"],
+                    "aec_value": decoded["aec_value"],
+                    "agc_gain": decoded["agc_gain"],
+                    "agc_gain_raw": decoded["agc_gain_raw"],
+                    "sensor_yavg": decoded["sensor_yavg"],
+                    "xclk_mhz": decoded["xclk_mhz"],
+                    "roi": [int(v) for v in decoded["roi"]],
+                    "rgb_bands": decoded["rgb_bands"].tolist(),
+                    "mean_intensity": round(float(np.mean(decoded["mean_frame"])), 2),
+                    "mean_flicker": round(float(np.mean(decoded["std_frame"])), 2),
+                    "max_flicker": round(float(np.max(decoded["std_frame"])), 2),
+                    "thermal_index": decoded["thermal_index"],
+                    "thermal_sequence_id": decoded["thermal_sequence_id"],
+                    "thermal_combustion_time": decoded["thermal_combustion_time"],
+                    "thermal_dt_s": (
+                        None
+                        if np.isnan(decoded["thermal_dt_s"])
+                        else round(decoded["thermal_dt_s"], 3)
+                    ),
+                }
+                client.publish(self.camera_diagnostic_topic, json.dumps(diagnostics))
+
+        except Exception as e:
+            logger.error(f"Error processing camera message: {e}")
 
 
     def _on_log_message(self, payload: bytes):
@@ -858,6 +1221,28 @@ def main():
         help="Regular expression of device log lines not to write (default: the per-packet "
         "StoveLink echo, which the HDF5 file already holds); empty string keeps all lines",
     )
+    parser.add_argument(
+        "--camera-topic",
+        default=None,
+        help="Optional MQTT topic for ESP32-S3 camera sidecar binary packets "
+        "(e.g. burnie/stovelink_cam); disabled when omitted",
+    )
+    parser.add_argument(
+        "--camera-preview-topic",
+        default=None,
+        help="Optional MQTT topic to publish Home Assistant base64 BMP camera preview images",
+    )
+    parser.add_argument(
+        "--camera-preview-mode",
+        choices=CameraImageGenerator.VALID_MODES,
+        default="side_by_side",
+        help="Camera preview rendering mode: side_by_side (mean + flicker, default), mean, or flicker",
+    )
+    parser.add_argument(
+        "--camera-diagnostic-topic",
+        default=None,
+        help="Optional MQTT topic to publish camera exposure/flicker/ROI JSON diagnostics",
+    )
 
     args = parser.parse_args()
 
@@ -872,6 +1257,10 @@ def main():
         diagnostic_topic=args.diagnostic_topic,
         log_topic=args.log_topic,
         log_exclude=args.log_exclude,
+        camera_topic=args.camera_topic,
+        camera_preview_topic=args.camera_preview_topic,
+        camera_preview_mode=args.camera_preview_mode,
+        camera_diagnostic_topic=args.camera_diagnostic_topic,
         hdf5_dir=args.hdf5_dir,
         username=args.username,
         password=args.password,

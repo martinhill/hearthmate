@@ -17,3 +17,7 @@ simulation/*.png
 .envrc
 simulation/vent_steps_cache.npz
 simulation/vent_steps_rows.npy
+
+# ESP32-S3 camera sidecar build artifacts and local credentials
+camera_firmware/.pio/
+camera_firmware/include/secrets.h
