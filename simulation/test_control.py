@@ -647,7 +647,11 @@ def test_plateau_stall_detection():
     # 1. Evening 21 Dec 2026 plateau: catches at ~14m, climbs to 190C by 27m, levels off 190-200C
     #    until 48m, then poked and climbs to 281C -> must assert fire_stalled during the plateau
     #    (with 0 back-offs), stay stalled through the slow 190->200C creep, recover cleanly to
-    #    regulate once rising >= stall_recovery_rise, and finish in coals.
+    # 1. Low-temp plateau (21 Dec 2026 evening: catches at 14m, climbs to 190C by 27m, levels
+    #    off at 190-200C for 24m, then finally flares up at 50m -> 281C -> coals):
+    #    Because peak < low_backoff_temp (210C), it tries one back-off (recovering), does not
+    #    exit early on +0.9 C/min drift, restores vent and enters stalled after 10 min, then
+    #    resumes regulate once rising >= stall_recovery_rise, and finishes in coals.
     points = [
         (0, 115), (4, 101), (11, 105), (14, 130), (18, 170), (27, 190),
         (38, 191), (48, 200), (50, 191), (56, 246), (65, 278), (78, 281), (90, 260),
@@ -664,20 +668,42 @@ def test_plateau_stall_detection():
         ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate=regulate)
         ctl.start(0.0)
         phases = []
-        stalled_at_45m = False
+        stalled_at_48m = False
         while clock.t <= 90 * 60:
             ctl.update_temperature(trace_temp(clock.t))
             if not phases or phases[-1][1] != ctl.phase:
                 phases.append((clock.t / 60.0, ctl.phase))
-            if abs(clock.t - 45 * 60) < 1e-6:
-                stalled_at_45m = ctl.fire_stalled
+            if abs(clock.t - 48 * 60) < 1e-6:
+                stalled_at_48m = ctl.fire_stalled
             clock.t += 10
         phase_names = [p for _, p in phases]
-        assert ctl.rescues == 0, f"[{regulate}] unexpected back-off on plateau: {ctl.rescues}"
-        assert stalled_at_45m, f"[{regulate}] fire_stalled should be True at 45m, phases={phases}"
-        assert phase_names == ["ignition", "regulate", "stalled", "regulate", "coals"], (
+        if regulate == "predict":
+            # predict stays at 0.25 with no closing step, still > ACTUATOR_DEADBAND so backs off
+            pass
+        assert ctl.rescues == 1, f"[{regulate}] expected 1 low-temp plateau back-off: {ctl.rescues}"
+        assert stalled_at_48m, f"[{regulate}] fire_stalled should be True at 48m, phases={phases}"
+        assert phase_names == ["ignition", "regulate", "recovering", "stalled", "regulate", "coals"], (
             f"[{regulate}] unexpected phase sequence: {phases}"
         )
+
+    # 1b. Mid-temp plateau (>= low_backoff_temp=210C, still < target - coals_margin=250C):
+    #     must transition directly regulate -> stalled with 0 back-offs.
+    for regulate in ("adaptive", "trim", "predict"):
+        clock = Clock(0.0)
+        ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate=regulate)
+        ctl.start(0.0)
+        for _ in range(270):  # 45 min: 0..10m 120->195, 10..20m 195->225, 20..45m flat at 225C
+            m = clock.t / 60.0
+            if m <= 10:
+                t_val = 120.0 + 7.5 * m
+            elif m <= 20:
+                t_val = 195.0 + 3.0 * (m - 10.0)
+            else:
+                t_val = 225.0
+            ctl.update_temperature(t_val)
+            clock.t += 10
+        assert ctl.phase == PHASE_STALLED and ctl.fire_stalled, f"[{regulate}] expected stalled, got {ctl.phase}"
+        assert ctl.rescues == 0, f"[{regulate}] unexpected back-off on mid-temp plateau: {ctl.rescues}"
 
     # 2. Plateau near target (peak >= target - coals_margin, e.g. cruising at 280C with target
     #    bumped to 310C) must NOT falsely stall
@@ -768,6 +794,121 @@ def test_plateau_stall_detection():
     assert ctl.phase == PHASE_REGULATE and not ctl.fire_stalled
 
 
+def test_low_temp_plateau_and_fall_recovery():
+    """Halt closing on flat trend, 1-shot low-temp back-off (plateau or falling < 210C),
+    breakout confirmation, manual rescue exiting stalled, and state persistence."""
+    # 1. Adaptive mode halts closing as soon as trend <= plateau_slope (0.5 C/min)
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=3000, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    # 0..10m climb 125->155C (+3/min -> catches and regulates), then drift at +0.3 C/min
+    for _ in range(60):
+        ctl.update_temperature(125.0 + 3.0 * (clock.t / 60.0))
+        clock.t += 10
+    assert ctl.phase == PHASE_REGULATE
+    # Let trend settle below plateau_slope while still gently positive (+0.3 C/min)
+    t_val = 155.0
+    for _ in range(36):  # 6 min at +0.3 C/min -> trend <= 0.5
+        t_val += 0.3 / 6.0
+        ctl.update_temperature(t_val)
+        clock.t += 10
+    assert 0.0 < ctl.trend * 60 <= ctl.plateau_slope
+    pos_at_flat = ctl.position
+    for _ in range(12):  # 2 more min while plateau_timer accumulates (before 300s backoff)
+        t_val += 0.3 / 6.0
+        ctl.update_temperature(t_val)
+        clock.t += 10
+    assert ctl.phase == PHASE_REGULATE
+    assert abs(ctl.position - pos_at_flat) < 1e-9, (
+        f"Vent crept during plateau: {pos_at_flat:.4f} -> {ctl.position:.4f}"
+    )
+
+    # 2. Low-temp plateau back-off ignores +0.7 C/min drift flicker, then recovers on breakout
+    while ctl.phase == PHASE_REGULATE and clock.t < 3000:
+        t_val += 0.3 / 6.0
+        ctl.update_temperature(t_val)
+        clock.t += 10
+    assert ctl.phase == PHASE_RECOVERING and ctl.plateau_recovery and ctl.low_rescues == 1
+    assert ctl.position < pos_at_flat - 0.15, "Expected back-off re-opening"
+    # Slight +0.7 C/min drift for 3 min must NOT cancel plateau recovery prematurely
+    for _ in range(18):
+        t_val += 0.7 / 6.0
+        ctl.update_temperature(t_val)
+        clock.t += 10
+    assert ctl.phase == PHASE_RECOVERING, f"Exited plateau recovery prematurely on +0.7/min: {ctl.phase}"
+    # Strong breakout (+5 C/min) exits recovering -> regulate cleanly
+    for _ in range(30):
+        t_val += 5.0 / 6.0
+        ctl.update_temperature(t_val)
+        clock.t += 10
+        if ctl.phase == PHASE_REGULATE:
+            break
+    assert ctl.phase == PHASE_REGULATE and not ctl.plateau_recovery
+
+    # 3. Low-temp falling (< 210C) after early close expires gets 1 back-off, not 2
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    # 0..10m climb 100->145C (catches ~8m, big_close_time ~480s), 10..30m climb slowly 145->178C
+    # (so big_close_time expires at ~1680s = 28m while peak stays < 210C)
+    for _ in range(180):
+        m = clock.t / 60.0
+        t_val = 100.0 + 4.5 * m if m <= 10 else 145.0 + 1.65 * (m - 10.0)
+        ctl.update_temperature(t_val)
+        clock.t += 10
+    assert ctl.phase == PHASE_REGULATE and ctl.peak_temp < 210.0 and ctl.position > 0.35
+    # Now fall at -2 C/min -> must back off once (low_rescues == 1), then fail & restore -> stalled
+    t_val = 178.0
+    saw_recovering = False
+    pos_before = ctl.position
+    for _ in range(90):  # 15 min
+        t_val -= 2.0 / 6.0
+        ctl.update_temperature(t_val)
+        if ctl.phase == PHASE_RECOVERING:
+            saw_recovering = True
+        clock.t += 10
+    assert saw_recovering, "Expected low-temp falling back-off"
+    assert ctl.phase == PHASE_STALLED and ctl.low_rescues == 1 and ctl.rescues == 1
+    assert ctl.position >= pos_before, "Failed back-off must restore pre-backoff vent position"
+
+    # 4. Manual rescue opening (>= 0.15) while stalled exits stalled -> regulate; closing stays stalled
+    ctl.position = 0.85
+    ctl.adjust(0.90)  # manual close while stalled stays stalled
+    assert ctl.phase == PHASE_STALLED
+    ctl.adjust(0.80)  # tiny open (0.10 < 0.15) stays stalled
+    assert ctl.phase == PHASE_STALLED
+    ctl.adjust(0.40)  # substantial rescue opening (0.40 >= 0.15) resumes regulate
+    assert ctl.phase == PHASE_REGULATE and ctl.stall_low is None
+
+    # 5. State persistence & backwards-compatible restore defaults for new fields
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    t_val = 125.0
+    for _ in range(210):  # climb to 160C then plateau into recovering
+        m = clock.t / 60.0
+        t_val = 125.0 + 3.5 * m if m <= 10 else 160.0
+        ctl.update_temperature(t_val)
+        if ctl.phase == PHASE_RECOVERING:
+            break
+        clock.t += 10
+    assert ctl.phase == PHASE_RECOVERING and ctl.plateau_recovery and ctl.low_rescues == 1
+    saved = ctl.save_state()
+    assert saved["low_rescues"] == 1
+    assert saved["plateau_recovery"] is True
+    assert saved["rescue_temp"] is not None
+    ctl2 = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl2.restore_state(saved, 10.0)
+    assert ctl2.low_rescues == 1 and ctl2.plateau_recovery is True
+    assert abs(ctl2.rescue_temp - saved["rescue_temp"]) < 1e-6
+    old_saved = dict(saved)
+    for k in ("low_rescues", "plateau_recovery", "rescue_temp"):
+        old_saved.pop(k)
+    ctl3 = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl3.restore_state(old_saved, 10.0)
+    assert ctl3.low_rescues == 0 and ctl3.plateau_recovery is False and ctl3.rescue_temp is None
+
+
 def main():
     tests = [
         test_airvent_single_turn_and_multiturn,
@@ -778,6 +919,7 @@ def main():
         test_vent_param_tuning_and_persistence,
         test_hybrid_ignition_criteria,
         test_plateau_stall_detection,
+        test_low_temp_plateau_and_fall_recovery,
     ]
     for fn in tests:
         fn()

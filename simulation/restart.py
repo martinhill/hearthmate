@@ -274,7 +274,10 @@ def main():
     # mid-burn): drop the fields added since the first resumable version
     clock.t = 5010
     old = json.loads(broker.retained[Device.TOPIC])
-    for key in ("baseline", "trim", "probe_sign", "probe_age", "probe_rates"):
+    for key in (
+        "baseline", "trim", "probe_sign", "probe_age", "probe_rates",
+        "plateau_timer", "low_rescues", "rescue_temp", "plateau_recovery",
+    ):
         old["function"].pop(key, None)
     dev2 = Device(hw, broker, clock, "temp_control")
     ok, why = dev2.store.check(old, "AUTO_RELOAD", 0.0)

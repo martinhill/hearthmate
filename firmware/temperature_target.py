@@ -24,6 +24,11 @@ ACTUATOR_DEADBAND = 0.07
 # Physical sanity bounds (degC) to reject corrupted MLX90640 frames (e.g. > 600C or NaN)
 MIN_VALID_TEMP = -20.0
 MAX_VALID_TEMP = 550.0
+# Plateau back-off recovery requires a real breakout rather than a +0.5C/min drift flicker
+PLATEAU_RECOVERY_SLOPE = 1.5  # degC/min sustained for confirm_time
+PLATEAU_RECOVERY_RISE = 15.0  # degC above rescue_temp while rising
+# Manual opening while stalled that exits back to regulate (cooperating with a manual rescue)
+MANUAL_RESCUE_OPEN = 0.15
 
 
 class TemperatureTargetFunction(VentFunctionABC):
@@ -93,6 +98,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         early_position=None,
         stall_min_time=None,
         plateau_stall_time=None,
+        low_backoff_temp=None,
         margin=None,
         confirm_time=None,
         plateau_slope=None,
@@ -217,10 +223,15 @@ class TemperatureTargetFunction(VentFunctionABC):
         # so a slow-catching load isn't mistaken for a weak one
         self.stall_min_time = setting(stall_min_time, "TT_STALL_MIN_TIME", 900)
         # How long (s) a below-target plateau (trend <= plateau_slope) in regulate must persist
-        # after stall_min_time (without ever nearing target) before declaring a stall. 0 disables.
+        # after stall_min_time (without ever nearing target) before acting on it. 0 disables.
         # Because trend is a 300 s OLS slope on the 60 s EMA, 300 s corresponds to ~7-8 min of
         # flat temperature (93% precision on 227 recorded burns, 0 false positives in sim).
         self.plateau_stall_time = setting(plateau_stall_time, "TT_PLATEAU_STALL_TIME", 300)
+        # Peak temperature ceiling (degC) for one automatic low-temp back-off when a cool fire
+        # plateaus or sags in regulate with the vent partially closed (e.g. large/slow overnight
+        # logs on 30 Dec 2026). Hotter modest loads (>= 210C, like exhausted cold starts) go
+        # straight to stalled without wasting air. 0 disables.
+        self.low_backoff_temp = setting(low_backoff_temp, "TT_LOW_BACKOFF_TEMP", 210)
         # degC below target that counts as "not at target" (target reached, stall, coals)
         self.margin = setting(margin, "TT_MARGIN", 25)
         # How long (s) a below-target decline or plateau must persist before acting on it
@@ -272,7 +283,10 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.confirm_timer = 0.0
         self.plateau_timer = 0.0
         self.rescues = 0
+        self.low_rescues = 0
         self.rescue_time = None
+        self.rescue_temp = None
+        self.plateau_recovery = False
         self.pre_backoff_position = None
         self.ignition_low = None
         self.ignition_fast_timer = 0.0
@@ -339,6 +353,13 @@ class TemperatureTargetFunction(VentFunctionABC):
         if self.phase == PHASE_RECOVERING:
             self.phase = PHASE_REGULATE
             self.pre_backoff_position = None
+            self.plateau_recovery = False
+            self.rescue_temp = None
+        elif self.phase == PHASE_STALLED and old_position - new_position >= MANUAL_RESCUE_OPEN:
+            # Substantial manual opening during a stall is a manual rescue: resume regulating
+            # instead of immediately re-closing at the linear stalled rate
+            self.phase = PHASE_REGULATE
+            self.stall_low = None
         self._log_event("manual move %.3f -> %.3f" % (old_position, new_position))
 
     def set_target(self, target):
@@ -370,7 +391,10 @@ class TemperatureTargetFunction(VentFunctionABC):
             "confirm_timer": self.confirm_timer,
             "plateau_timer": round(self.plateau_timer, 2),
             "rescues": self.rescues,
+            "low_rescues": self.low_rescues,
             "rescue_age": self._age(self.rescue_time),
+            "rescue_temp": rnd(self.rescue_temp, 2),
+            "plateau_recovery": self.plateau_recovery,
             "ignition_low": rnd(self.ignition_low, 2),
             "stall_low": rnd(self.stall_low, 2),
             "fallback_age": self._age(self.fallback_time),
@@ -408,7 +432,10 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.confirm_timer = state["confirm_timer"]
         self.plateau_timer = state.get("plateau_timer", 0.0)
         self.rescues = state["rescues"]
+        self.low_rescues = state.get("low_rescues", 0)
         self.rescue_time = self._time(state["rescue_age"])
+        self.rescue_temp = state.get("rescue_temp")
+        self.plateau_recovery = state.get("plateau_recovery", False)
         self.ignition_low = state["ignition_low"]
         self.stall_low = state["stall_low"]
         self.fallback_time = self._time(state["fallback_age"])
@@ -600,9 +627,22 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.confirm_timer = 0.0
         return False
 
+    def _can_low_backoff(self):
+        "One automatic back-off when a cool fire (< low_backoff_temp) plateaus or sags"
+        return (
+            self.low_backoff_temp > 0
+            and self.peak_temp is not None
+            and self.peak_temp < self.low_backoff_temp
+            and self.position > ACTUATOR_DEADBAND
+            and self.low_rescues == 0
+            and self.rescues < self.max_rescues
+        )
+
     def _check_plateau_stall(self, elapsed, dt, below, rising, falling, backoff_pending):
         """A fire in regulate that never came near the target and levels off (not rising) for
-        plateau_stall_time after stall_min_time is unlikely to reach target: transition to stalled.
+        plateau_stall_time after stall_min_time is unlikely to reach target on its own. If its
+        peak is still below low_backoff_temp with the vent partially closed (e.g. large slow logs),
+        try one automatic back-off first; otherwise transition directly to stalled.
         When a back-off is pending on an active fall (trend or fast slope below -plateau_slope),
         let the falling confirmation resolve it first rather than preempting the rescue."""
         if (
@@ -618,6 +658,10 @@ class TemperatureTargetFunction(VentFunctionABC):
                 self.plateau_timer >= self.plateau_stall_time
                 and not (actively_falling and backoff_pending)
             ):
+                if self._can_low_backoff():
+                    self.low_rescues += 1
+                    self._back_off(self.time_func(), elapsed, from_plateau=True)
+                    return True
                 self._set_phase(PHASE_STALLED, elapsed, "fire plateaued below target")
                 return True
         else:
@@ -756,11 +800,27 @@ class TemperatureTargetFunction(VentFunctionABC):
                 and falling
                 and self.slope * 60 < -self.plateau_slope
             )
-            if rising or not below:
+            if self.plateau_recovery:
+                # Entered from a near-flat plateau: require a real breakout rather than a
+                # transient +0.5 C/min drift flicker before returning to regulate
+                recovered = (
+                    not below
+                    or (
+                        self.rescue_temp is not None
+                        and temp >= self.rescue_temp + PLATEAU_RECOVERY_RISE
+                        and rising
+                    )
+                    or self._confirmed(trend_per_min >= PLATEAU_RECOVERY_SLOPE, dt)
+                )
+            else:
+                recovered = rising or not below
+            if recovered:
                 self.last_error = error
                 self.pi_position = self.position
                 self.close_log = []
                 self.pre_backoff_position = None
+                self.plateau_recovery = False
+                self.rescue_temp = None
                 self._rebase(self.position)
                 next_phase = self.recover_phase if below else PHASE_REGULATE
                 self._set_phase(next_phase, elapsed, "fire recovered")
@@ -779,6 +839,8 @@ class TemperatureTargetFunction(VentFunctionABC):
                     self._rebase(self.position)
                     restore_note = " (restoring vent %.3f -> %.3f)" % (old_pos, self.position)
                 self.pre_backoff_position = None
+                self.plateau_recovery = False
+                self.rescue_temp = None
                 if self.peaked_near_target:
                     self._set_phase(
                         PHASE_COALS,
@@ -836,10 +898,13 @@ class TemperatureTargetFunction(VentFunctionABC):
             if temp < self.cold_hold_temp and self.position >= self.early_position:
                 # Hold at early_position after an early cold-start catch until the firebox is hot
                 rate_factor = 0.0
-            elif trend_per_min <= 0.0:
+            elif trend_per_min <= self.plateau_slope:
+                # Halt closing as soon as the climb flattens into the plateau band
                 rate_factor = 0.0
             elif trend_per_min < self.climb_ref:
-                rate_factor = 0.25 + 0.5 * (trend_per_min / self.climb_ref)
+                span = self.climb_ref - self.plateau_slope
+                frac = (trend_per_min - self.plateau_slope) / span if span > 0 else 1.0
+                rate_factor = 0.25 + 0.5 * frac
             elif temp < 200.0 and self.position < 0.4:
                 # Below 200C from mostly open, excess air cools the flame: close at full linear rate
                 rate_factor = 1.0
@@ -874,6 +939,9 @@ class TemperatureTargetFunction(VentFunctionABC):
         )
         if self._confirmed(below and falling, dt):
             if recent_big_close:
+                self._back_off(now, elapsed)
+            elif self._can_low_backoff():
+                self.low_rescues += 1
                 self._back_off(now, elapsed)
             elif self.peaked_near_target:
                 self._set_phase(PHASE_COALS, elapsed, "coal stage")
@@ -996,23 +1064,26 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.probe_start = now
         self.probe_sum, self.probe_count = 0.0, 0
 
-    def _back_off(self, now, elapsed):
+    def _back_off(self, now, elapsed, from_plateau=False):
         "Re-open to where the vent was before the recent closing steps, limited to backoff_limit"
         if self.rescues >= self.max_rescues:
             reason = "starved again after %d back-offs" % self.rescues
             self._set_phase(PHASE_STALLED, elapsed, reason)
             return
         old_position = self.position
-        # Trim mode can back off after a deliberate close with no closing step logged since
-        # (the log keeps stall_window): re-open by the limit
+        # Trim mode (and low-temp back-offs in adaptive mode) can back off with no closing step
+        # logged in close_log: re-open by backoff_limit
         earlier_position = self.close_log[0][1] if self.close_log else 0.0
         self.position = max(earlier_position, self.position - self.backoff_limit)
         self.rescues += 1
         self.rescue_time = now
+        self.rescue_temp = self.filtered_temp
+        self.plateau_recovery = from_plateau
         self.pre_backoff_position = old_position
         self.recover_phase = self.phase
         self._rebase(self.position)
-        reason = "starved by closing, back-off %.3f -> %.3f" % (old_position, self.position)
+        prefix = "low-temp plateau" if from_plateau else "starved by closing"
+        reason = "%s, back-off %.3f -> %.3f" % (prefix, old_position, self.position)
         self._set_phase(PHASE_RECOVERING, elapsed, reason)
         self.close_log = []
 
