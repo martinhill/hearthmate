@@ -13,7 +13,14 @@ from pathlib import Path
 # Add the service directory this file lives in to the path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from stovelink_service import ThermalImageGenerator, StoveLinkDecoder, StoveLinkService
+from stovelink_service import (
+    CameraImageGenerator,
+    StoveLinkCamDecoder,
+    StoveLinkDecoder,
+    StoveLinkService,
+    ThermalImageGenerator,
+)
+import json
 import struct
 import h5py
 import tempfile
@@ -320,12 +327,69 @@ class TestThermalImageGenerator:
             return False
 
 
-def make_packet(sequence_id, combustion_time, max_temp=100.0):
+def make_packet(sequence_id, combustion_time, max_temp=100.0, vent_pct=50.0):
     "StoveLink packet with a flat thermal frame at max_temp °C"
     header = struct.pack(
-        "<IIfHfH", sequence_id, sequence_id * 10000, 50.0, combustion_time, 20.0, 0
+        "<IIfHfH", sequence_id, sequence_id * 10000, vent_pct, combustion_time, 20.0, 0
     )
     return header + struct.pack("<768H", *([int(max_temp * 10)] * 768))
+
+
+def make_camera_packet(
+    sequence_id=1,
+    timestamp_ms=10000,
+    burst_duration_ms=1200,
+    aec_value=512,
+    agc_gain_raw=0x10,
+    agc_gain_x100=200,
+    burst_frames=12,
+    xclk_mhz_x10=100,
+    roi=(16, 12, 128, 96),
+    src_size=(160, 120),
+    out_size=(32, 24),
+    flags=0x1F,
+    rgb_bands=(10, 20, 180, 220, 200, 15, 190, 40, 10),
+    sensor_yavg=88,
+    mean_frame=None,
+    std_frame=None,
+    magic=b"SLCM",
+    version=1,
+):
+    """Build a StoveLink optical/NIR camera sidecar binary packet (SLCM v1)."""
+    if mean_frame is None:
+        mean_frame = np.full((24, 32), 64.25, dtype=np.float32)
+    if std_frame is None:
+        std_frame = np.full((24, 32), 12.50, dtype=np.float32)
+
+    header = struct.pack(
+        StoveLinkCamDecoder.HEADER_FORMAT,
+        magic,
+        version,
+        flags,
+        StoveLinkCamDecoder.HEADER_SIZE,
+        sequence_id,
+        timestamp_ms,
+        burst_duration_ms,
+        aec_value,
+        agc_gain_raw,
+        burst_frames,
+        xclk_mhz_x10,
+        roi[0],
+        roi[1],
+        roi[2],
+        roi[3],
+        src_size[0],
+        src_size[1],
+        out_size[0],
+        out_size[1],
+        agc_gain_x100,
+        *rgb_bands,
+        sensor_yavg,
+        0,
+    )
+    mean_u16 = np.clip(np.round(mean_frame * 100.0), 0, 25500).astype("<u2").tobytes()
+    std_u16 = np.clip(np.round(std_frame * 100.0), 0, 25500).astype("<u2").tobytes()
+    return header + mean_u16 + std_u16
 
 
 class TestDeviceLog:
@@ -743,8 +807,350 @@ class TestBurnCycle:
             return False
 
 
+class TestCameraSidecar:
+    """Test cases for ESP32-S3 camera sidecar decoding, HA preview, and synchronized HDF5 storage"""
+
+    MAX_BURN_SECONDS = 6 * 3600
+    TEMP_CHECK_AFTER_SECONDS = 2 * 3600
+
+    def __init__(self):
+        self.test_count = 0
+        self.passed_count = 0
+
+    def make_recording_client(self):
+        published = []
+        subscribed = []
+        client = SimpleNamespace(
+            publish=lambda topic, payload, qos=0, retain=False: published.append(
+                (topic, payload, qos, retain)
+            ),
+            subscribe=lambda topic: subscribed.append(topic),
+        )
+        return client, published, subscribed
+
+    def make_service(self, hdf5_dir, **kwargs):
+        service = StoveLinkService(
+            mqtt_host="localhost",
+            mqtt_port=1883,
+            input_topic="burnie/stovelink",
+            dynamic_topic="burnie/thermal_camera/dynamic",
+            static_topic="burnie/thermal_camera/static",
+            static_min_temp=100.0,
+            static_max_temp=350.0,
+            hdf5_dir=hdf5_dir,
+            **kwargs,
+        )
+        service.storage.open()
+        return service
+
+    def send(self, service, client, topic, payload):
+        message = SimpleNamespace(topic=topic, payload=payload)
+        service._on_message(client, None, message)
+
+    def test_cam_decoder_roundtrip_and_validation(self):
+        """StoveLinkCamDecoder unpacks SLCM v1 headers/frames and rejects malformed packets"""
+        print("\n=== Camera 1: Decoder Roundtrip & Validation ===")
+        self.test_count += 1
+        decoder = StoveLinkCamDecoder()
+        assert decoder.HEADER_SIZE == 52
+        assert decoder.PACKET_SIZE == 3124
+
+        mean_in = np.linspace(0.0, 250.0, 768, dtype=np.float32).reshape(24, 32)
+        std_in = np.linspace(0.0, 45.0, 768, dtype=np.float32).reshape(24, 32)
+        pkt = make_camera_packet(
+            sequence_id=77,
+            timestamp_ms=43210,
+            burst_duration_ms=1350,
+            aec_value=820,
+            agc_gain_raw=0x18,
+            agc_gain_x100=300,
+            burst_frames=14,
+            xclk_mhz_x10=100,
+            roi=(20, 10, 120, 90),
+            rgb_bands=(15, 25, 210, 240, 215, 20, 200, 35, 10),
+            sensor_yavg=102,
+            mean_frame=mean_in,
+            std_frame=std_in,
+        )
+        decoded = decoder.decode_packet(pkt)
+        assert decoded["sequence_id"] == 77
+        assert decoded["timestamp_ms"] == 43210
+        assert decoded["burst_duration_ms"] == 1350
+        assert decoded["aec_value"] == 820
+        assert decoded["agc_gain_raw"] == 0x18
+        assert decoded["agc_gain"] == 3.0
+        assert decoded["burst_frames"] == 14
+        assert decoded["xclk_mhz"] == 10.0
+        assert decoded["sensor_yavg"] == 102
+        assert list(decoded["roi"]) == [20, 10, 120, 90]
+        assert decoded["rgb_bands"].shape == (3, 3)
+        assert decoded["rgb_bands"][0].tolist() == [15, 25, 210]
+        assert decoded["mean_frame"].shape == (24, 32)
+        assert decoded["std_frame"].shape == (24, 32)
+        assert np.allclose(decoded["mean_frame"], mean_in, atol=0.01)
+        assert np.allclose(decoded["std_frame"], std_in, atol=0.01)
+
+        # Validation error cases
+        for bad_pkt in (
+            b"short",
+            make_camera_packet(magic=b"NOPE"),
+            make_camera_packet(version=99),
+            make_camera_packet(out_size=(16, 12)),
+            pkt[:-4],
+        ):
+            try:
+                decoder.decode_packet(bad_pkt)
+                raise AssertionError("Malformed camera packet should have raised ValueError")
+            except ValueError:
+                pass
+        print("✓ Camera decoder roundtrip & validation passed")
+        self.passed_count += 1
+
+    def test_camera_image_generator_modes(self):
+        """CameraImageGenerator supports side_by_side (64x24), mean, and flicker without flipping"""
+        print("\n=== Camera 2: Preview Image Modes ===")
+        self.test_count += 1
+        gen = CameraImageGenerator()
+        mean_frame = np.zeros((24, 32), dtype=np.float32)
+        mean_frame[:, :16] = 200.0  # Bright left half
+        mean_frame[:, 16:] = 20.0   # Dark right half
+
+        std_frame = np.zeros((24, 32), dtype=np.float32)
+        std_frame[:, 16:] = 30.0    # Flicker on right half
+
+        sbs = gen.frames_to_rgb(mean_frame, std_frame, mode="side_by_side")
+        assert sbs.shape == (24, 64, 3) and sbs.dtype == np.uint8
+        # Left panel (mean): bright on left (cols 0..15), dark on right (cols 16..31) — no flip
+        assert np.mean(sbs[:, :16, 0]) > 180 and np.mean(sbs[:, 16:32, 0]) < 30
+        # Right panel (flicker): blue/cold on left (cols 32..47), red/hot on right (cols 48..63)
+        assert np.mean(sbs[:, 32:48, 2]) > 200 and np.mean(sbs[:, 48:, 0]) > 200
+
+        b64 = gen.get_base64_image(mean_frame, std_frame, mode="side_by_side")
+        bmp = base64.b64decode(b64)
+        assert bmp[:2] == b"BM"
+        bmp_w = struct.unpack("<I", bmp[18:22])[0]
+        bmp_h = struct.unpack("<I", bmp[22:26])[0]
+        assert (bmp_w, bmp_h) == (64, 24), f"Expected 64x24 BMP, got {bmp_w}x{bmp_h}"
+
+        for mode in ("mean", "flicker"):
+            rgb = gen.frames_to_rgb(mean_frame, std_frame, mode=mode)
+            assert rgb.shape == (24, 32, 3)
+            raw = base64.b64decode(gen.get_base64_image(mean_frame, std_frame, mode=mode))
+            assert struct.unpack("<II", raw[18:26]) == (32, 24)
+        print("✓ Camera preview image modes passed")
+        self.passed_count += 1
+
+    def test_thermal_only_backwards_compatibility(self):
+        """Without --camera-topic, HDF5 files stay thermal-only with no /optical group"""
+        print("\n=== Camera 3: Thermal-Only Backwards Compatibility ===")
+        self.test_count += 1
+        with tempfile.TemporaryDirectory() as tmp:
+            client, _, subscribed = self.make_recording_client()
+            service = self.make_service(tmp)
+            service._on_connect(client, None, None, 0)
+            assert subscribed == ["burnie/stovelink"]
+
+            self.send(service, client, "burnie/stovelink", make_packet(1, 100))
+            service.storage.close()
+            with h5py.File(Path(tmp) / "current_cycle.h5", "r") as h5:
+                assert "optical" not in h5
+                assert list(h5["sequence_ids"][:]) == [1]
+        print("✓ Thermal-only backwards compatibility passed")
+        self.passed_count += 1
+
+    def test_synchronized_optical_storage_and_alignment(self):
+        """Optical packets are stored in /optical aligned with thermal index, vent, and comb time"""
+        print("\n=== Camera 4: Synchronized Optical Storage & Alignment ===")
+        self.test_count += 1
+        with tempfile.TemporaryDirectory() as tmp:
+            client, published, subscribed = self.make_recording_client()
+            service = self.make_service(
+                tmp,
+                camera_topic="burnie/stovelink_cam",
+                camera_preview_topic="burnie/optical_camera/preview",
+                camera_preview_mode="side_by_side",
+                camera_diagnostic_topic="burnie/optical_camera/state",
+            )
+            service._on_connect(client, None, None, 0)
+            assert "burnie/stovelink_cam" in subscribed
+
+            with mock.patch(
+                "stovelink_service.time.time", side_effect=[1000.0, 1010.0, 1012.5]
+            ):
+                # Optical packet arriving before any thermal frame in this cycle
+                self.send(
+                    service, client, "burnie/stovelink_cam", make_camera_packet(sequence_id=1)
+                )
+                # Thermal frame #0 arrives
+                self.send(
+                    service,
+                    client,
+                    "burnie/stovelink",
+                    make_packet(sequence_id=10, combustion_time=120, max_temp=220.0, vent_pct=65.0),
+                )
+                # Optical packet arriving 2.5 s after thermal frame #0
+                self.send(
+                    service,
+                    client,
+                    "burnie/stovelink_cam",
+                    make_camera_packet(sequence_id=2, aec_value=310, agc_gain_x100=150),
+                )
+            service.storage.close()
+
+            with h5py.File(Path(tmp) / "current_cycle.h5", "r") as h5:
+                assert "optical" in h5
+                opt = h5["optical"]
+                assert opt["mean_frames"].shape == (2, 24, 32)
+                assert opt["std_frames"].shape == (2, 24, 32)
+                assert list(opt["sequence_ids"][:]) == [1, 2]
+                assert list(opt["aec_values"][:]) == [512, 310]
+                assert np.allclose(opt["agc_gains"][:], [2.0, 1.5])
+                assert list(opt["thermal_index"][:]) == [-1, 0]
+                assert list(opt["thermal_sequence_ids"][:]) == [-1, 10]
+                assert list(opt["thermal_combustion_times"][:]) == [-1, 120]
+                assert np.isnan(opt["thermal_vent_positions"][0])
+                assert abs(float(opt["thermal_vent_positions"][1]) - 65.0) < 0.01
+                assert np.isnan(opt["thermal_dt_s"][0])
+                assert abs(float(opt["thermal_dt_s"][1]) - 2.5) < 0.01
+
+            preview_msgs = [p for p in published if p[0] == "burnie/optical_camera/preview"]
+            diag_msgs = [p for p in published if p[0] == "burnie/optical_camera/state"]
+            assert len(preview_msgs) == 2
+            assert base64.b64decode(preview_msgs[-1][1])[:2] == b"BM"
+            diag = json.loads(diag_msgs[-1][1])
+            assert diag["sequence_id"] == 2
+            assert diag["aec_value"] == 310
+            assert diag["thermal_index"] == 0
+            assert diag["thermal_combustion_time"] == 120
+            assert diag["thermal_dt_s"] == 2.5
+        print("✓ Synchronized optical storage & alignment passed")
+        self.passed_count += 1
+
+    def test_camera_rotates_and_pauses_with_burn_cycle(self):
+        """Optical frames archive with the burn cycle, pause while idle/ended, and reset alignment"""
+        print("\n=== Camera 5: Rotation & Pause Lockstep With Burn Cycle ===")
+        self.test_count += 1
+        with tempfile.TemporaryDirectory() as tmp:
+            client, published, _ = self.make_recording_client()
+            service = self.make_service(
+                tmp,
+                camera_topic="burnie/stovelink_cam",
+                camera_preview_topic="burnie/optical_camera/preview",
+            )
+            # Active burn #1
+            self.send(
+                service, client, "burnie/stovelink", make_packet(1, 100, max_temp=200.0)
+            )
+            self.send(
+                service, client, "burnie/stovelink_cam", make_camera_packet(sequence_id=101)
+            )
+            # Burn ends (cold after 2h)
+            self.send(
+                service,
+                client,
+                "burnie/stovelink",
+                make_packet(2, self.TEMP_CHECK_AFTER_SECONDS + 10, max_temp=40.0),
+            )
+            assert not service.storage.is_open
+            archived = list(Path(tmp).glob("*/*/*.h5"))
+            assert len(archived) == 1
+            with h5py.File(archived[0], "r") as h5:
+                assert list(h5["sequence_ids"][:]) == [1, 2]
+                assert list(h5["optical/sequence_ids"][:]) == [101]
+                assert list(h5["optical/thermal_index"][:]) == [0]
+
+            # Between burns: camera packets still publish live preview, but nothing written
+            pre_count = len([p for p in published if p[0] == "burnie/optical_camera/preview"])
+            self.send(
+                service, client, "burnie/stovelink_cam", make_camera_packet(sequence_id=102)
+            )
+            post_count = len([p for p in published if p[0] == "burnie/optical_camera/preview"])
+            assert post_count == pre_count + 1, "Live preview should keep publishing between burns"
+            assert not (Path(tmp) / "current_cycle.h5").exists()
+
+            # New cycle starts via combustion time reset
+            self.send(service, client, "burnie/stovelink", make_packet(3, 0, max_temp=180.0))
+            self.send(
+                service, client, "burnie/stovelink_cam", make_camera_packet(sequence_id=103)
+            )
+            # Two zeros in a row -> idle: camera frames paused
+            self.send(service, client, "burnie/stovelink", make_packet(4, 0, max_temp=25.0))
+            assert service.storage.idle
+            self.send(
+                service, client, "burnie/stovelink_cam", make_camera_packet(sequence_id=104)
+            )
+            service.storage.close()
+
+            with h5py.File(Path(tmp) / "current_cycle.h5", "r") as h5:
+                assert list(h5["sequence_ids"][:]) == [3]
+                assert list(h5["optical/sequence_ids"][:]) == [103]
+                assert list(h5["optical/thermal_index"][:]) == [0]
+                assert list(h5["optical/thermal_sequence_ids"][:]) == [3]
+        print("✓ Rotation & pause lockstep with burn cycle passed")
+        self.passed_count += 1
+
+    def test_camera_failed_write_retried(self):
+        """Transient HDF5 write failure queues camera packets and flushes them on next write"""
+        print("\n=== Camera 6: Failed Camera Write Retried ===")
+        self.test_count += 1
+        with tempfile.TemporaryDirectory() as tmp:
+            client, _, _ = self.make_recording_client()
+            service = self.make_service(tmp, camera_topic="burnie/stovelink_cam")
+            real_file = h5py.File
+            calls = {"n": 0}
+
+            def busy_once(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise PermissionError(13, "Permission denied")
+                return real_file(*args, **kwargs)
+
+            with mock.patch("stovelink_service.h5py.File", side_effect=busy_once):
+                self.send(
+                    service, client, "burnie/stovelink_cam", make_camera_packet(sequence_id=1)
+                )
+                assert len(service.storage.pending_camera) == 1
+                self.send(
+                    service, client, "burnie/stovelink_cam", make_camera_packet(sequence_id=2)
+                )
+
+            with h5py.File(Path(tmp) / "current_cycle.h5", "r") as h5:
+                assert list(h5["optical/sequence_ids"][:]) == [1, 2]
+            assert not service.storage.pending_camera
+            service.storage.close()
+        print("✓ Failed camera write retried passed")
+        self.passed_count += 1
+
+    def run_all_tests(self):
+        print("=" * 60)
+        print("Camera Sidecar Ingestion Test Suite")
+        print("=" * 60)
+        try:
+            self.test_cam_decoder_roundtrip_and_validation()
+            self.test_camera_image_generator_modes()
+            self.test_thermal_only_backwards_compatibility()
+            self.test_synchronized_optical_storage_and_alignment()
+            self.test_camera_rotates_and_pauses_with_burn_cycle()
+            self.test_camera_failed_write_retried()
+            print("\n" + "=" * 60)
+            print(f"✓ All tests passed! ({self.passed_count}/{self.test_count})")
+            print("=" * 60)
+            return True
+        except AssertionError as e:
+            print(f"\n✗ Test failed: {e}")
+            print(f"Tests passed: {self.passed_count}/{self.test_count}")
+            return False
+        except Exception as e:
+            print(f"\n✗ Unexpected error: {e}")
+            import traceback
+
+            traceback.print_exc()
+            return False
+
+
 if __name__ == "__main__":
     success = TestThermalImageGenerator().run_all_tests()
     success = TestDeviceLog().run_all_tests() and success
     success = TestBurnCycle().run_all_tests() and success
+    success = TestCameraSidecar().run_all_tests() and success
     sys.exit(0 if success else 1)

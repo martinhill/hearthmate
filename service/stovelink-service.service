@@ -20,6 +20,11 @@ ExecStart=/opt/stovelink/.venv/bin/python3 -m stovelink_service \
     --diagnostic-topic burnie/service/state \
     --log-topic burnie/log \
     --hdf5-dir /mnt/burnie
+# Optional: append the flags below to ExecStart when the ESP32-S3 camera sidecar is enabled:
+#   --camera-topic burnie/stovelink_cam \
+#   --camera-preview-topic burnie/optical_camera/preview \
+#   --camera-preview-mode side_by_side \
+#   --camera-diagnostic-topic burnie/optical_camera/state
 Restart=on-failure
 RestartSec=10s
 StandardOutput=journal

@@ -80,6 +80,15 @@ Key configuration options in the `ExecStart` line:
   HDF5 file, see below)
 - `--log-exclude`: Regular expression of device log lines not to write (default: the per-packet
   `StoveLink packet:` echo, which the HDF5 file already holds; `''` keeps all lines)
+- `--camera-topic`: Optional MQTT topic for ESP32-S3 optical/NIR camera sidecar binary packets
+  (e.g. `burnie/stovelink_cam`). When omitted, camera ingestion is disabled and HDF5 files stay
+  thermal-only.
+- `--camera-preview-topic`: Optional MQTT topic to publish Home Assistant base64 BMP camera
+  previews.
+- `--camera-preview-mode`: Camera preview layout: `side_by_side` (64×24 mean + flicker, default),
+  `mean` (32×24 grayscale), or `flicker` (32×24 ironbow).
+- `--camera-diagnostic-topic`: Optional MQTT topic for JSON camera telemetry (AEC, AGC, ROI, RGB
+  zone bands, flicker summary, and thermal alignment).
 
 Example with authentication:
 
@@ -138,15 +147,38 @@ sudo systemctl stop stovelink-service
 The service stores thermal data in HDF5 format with the following structure:
 
 ```
-thermal_data.h5
-├── thermal_frames (shape: [N, 768])     # Raw temperature values in Celsius
+current_cycle.h5
+├── mlx90640_frames (shape: [N, 24, 32]) # Raw temperature values in Celsius
 ├── sequence_ids (shape: [N])            # Frame sequence numbers
 ├── timestamps_ms (shape: [N])           # Milliseconds since device boot
 ├── vent_positions (shape: [N])          # Vent position 0-100%
-└── combustion_times (shape: [N])        # Seconds since combustion started
+├── tmp36_temps (shape: [N])             # Board TMP36 ambient temp (°C)
+├── combustion_times (shape: [N])        # Seconds since combustion started
+└── optical/ (optional, only when --camera-topic is enabled)
+    ├── mean_frames (shape: [M, 24, 32])        # Mean luminance (0.0-255.0)
+    ├── std_frames (shape: [M, 24, 32])         # Per-pixel temporal std / flicker (0.0-255.0)
+    ├── sequence_ids (shape: [M])               # Camera sidecar sequence counter
+    ├── timestamps_ms (shape: [M])              # Camera sidecar ms since boot
+    ├── received_unix_s (shape: [M])            # Service wall-clock UTC epoch (float64)
+    ├── burst_durations_ms (shape: [M])         # Actual burst duration (ms)
+    ├── burst_frames (shape: [M])               # Number of frames in burst
+    ├── aec_values (shape: [M])                 # Live OV2640 16-bit exposure register
+    ├── agc_gains_raw (shape: [M])              # Live OV2640 8-bit gain register
+    ├── agc_gains (shape: [M])                  # Decoded linear AGC gain (1.0-31.0)
+    ├── sensor_yavg (shape: [M])                # Live OV2640 YAVG readout
+    ├── xclk_mhz (shape: [M])                   # Camera XCLK frequency (MHz)
+    ├── flags (shape: [M])                      # Capture mode bitmask
+    ├── roi (shape: [M, 4])                     # [roi_x, roi_y, roi_w, roi_h]
+    ├── rgb_bands (shape: [M, 3, 3])            # [top/mid/bot] x [R, G, B] mean summary
+    ├── thermal_index (shape: [M])              # Aligned row index in mlx90640_frames (-1 if none)
+    ├── thermal_sequence_ids (shape: [M])       # Aligned thermal sequence_id (-1 if none)
+    ├── thermal_combustion_times (shape: [M])   # Aligned combustion_time (-1 if none)
+    ├── thermal_vent_positions (shape: [M])     # Aligned vent_position (NaN if none)
+    └── thermal_dt_s (shape: [M])               # Seconds since aligned thermal packet (NaN if none)
 ```
 
-Where N is the number of frames stored.
+Where N is the number of thermal frames and M is the number of optical camera bursts stored during
+the same burn cycle. Optical frames rotate and pause/resume in lockstep with the thermal burn cycle.
 
 ### Burn cycle rotation
 
