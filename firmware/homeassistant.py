@@ -210,7 +210,7 @@ class HomeAssistant:
                     "command_topic": f"{self.topic_prefix}/duration/set",
                     "state_topic": f"{self.topic_prefix}/duration/state",
                     "device_class": "duration",
-                    "unit_of_meas": "minutes",
+                    "unit_of_meas": "min",
                     "min": 5,
                     "max": 60,
                     "avty": [
