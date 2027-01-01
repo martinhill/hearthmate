@@ -121,17 +121,20 @@ What happens next:
   still below target, otherwise back to `regulate`. When entered from a low-temp plateau, recovery
   requires a real breakout (trend ≥ 1.5°C/min sustained for `TT_CONFIRM_TIME`, or +15°C above the
   rescue temperature while rising) so minor drift doesn't cancel the back-off prematurely. If more
-  air doesn't help — either `TT_RECOVERY_TIME` expires or at `TT_RECOVERY_TIME / 2` (5 min) both
-  the 300 s trend and 120 s slope are still falling faster than `−TT_PLATEAU_SLOPE` — the fire is
-  fuel-limited: the vent immediately restores its pre-back-off position instead of crawling back
-  closed, and transitions to `coals` if the target was reached, otherwise `stalled`.
+  air doesn't help — either `TT_RECOVERY_TIME` expires, or on hotter loads (`peak ≥ TT_LOW_BACKOFF_TEMP`)
+  at `TT_RECOVERY_TIME / 2` (5 min) both the 300 s trend and 120 s slope are still falling faster
+  than `−TT_PLATEAU_SLOPE` — the fire is fuel-limited: the vent restores any `pre_backoff_position`
+  instead of crawling back closed, and transitions to `coals` if the target was reached, otherwise
+  `stalled`. Cool loads (`peak < TT_LOW_BACKOFF_TEMP`) get the full `TT_RECOVERY_TIME` (10 min).
 - From `stalled`, if the fire recovers, it goes back to `regulate`. Recovery means rising for
   `TT_CONFIRM_TIME`, and either `TT_STALL_RECOVERY_RISE` above its low while stalled or within
   `TT_MARGIN` of target (e.g. after adjusting the logs or adding kindling). Opening the vent by
-  at least `0.15` manually while stalled also returns immediately to `regulate` so the controller
-  cooperates with a manual rescue instead of closing against it. Below target, `regulate` holds the
-  vent while flat, so the recovery isn't closed off. Closing steps made while stalled are kept, so
-  a relapse soon after gets a back-off, and a relapse with no response returns to `stalled`.
+  at least `0.15` manually while stalled transitions to `recovering` (without consuming a rescue
+  or restoring `pre_backoff_position` on timeout), holding your manual position through stove dead
+  time and stale trailing trend until the fire rises back into `regulate`. Below target, `regulate`
+  holds the vent while flat, so the recovery isn't closed off. Closing steps made while stalled are
+  kept, so a relapse soon after gets a back-off, and a relapse with no response returns to
+  `stalled`.
 - A reload is always signalled by opening the vent fully. A partial opening only adjusts airflow
   for the existing logs and doesn't restart the burn.
 

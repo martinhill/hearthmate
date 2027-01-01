@@ -845,7 +845,8 @@ def test_low_temp_plateau_and_fall_recovery():
             break
     assert ctl.phase == PHASE_REGULATE and not ctl.plateau_recovery
 
-    # 3. Low-temp falling (< 210C) after early close expires gets 1 back-off, not 2
+    # 3. Low-temp falling (< 210C) after early close expires gets 1 back-off, gets the full
+    #    recovery_time (10 min, no 5-min early bailout), then restores vent -> stalled
     clock = Clock(0.0)
     ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
     ctl.start(0.0)
@@ -857,28 +858,81 @@ def test_low_temp_plateau_and_fall_recovery():
         ctl.update_temperature(t_val)
         clock.t += 10
     assert ctl.phase == PHASE_REGULATE and ctl.peak_temp < 210.0 and ctl.position > 0.35
-    # Now fall at -2 C/min -> must back off once (low_rescues == 1), then fail & restore -> stalled
+    # Now fall at -1.2 C/min -> must back off once (low_rescues == 1), stay in recovering past
+    # recovery_time/2 (300s), and only restore -> stalled at full recovery_time (600s)
     t_val = 178.0
-    saw_recovering = False
+    rescue_start = None
+    bail_time = None
     pos_before = ctl.position
-    for _ in range(90):  # 15 min
-        t_val -= 2.0 / 6.0
+    for _ in range(120):  # 20 min
+        t_val -= 1.2 / 6.0
         ctl.update_temperature(t_val)
-        if ctl.phase == PHASE_RECOVERING:
-            saw_recovering = True
+        if ctl.phase == PHASE_RECOVERING and rescue_start is None:
+            rescue_start = clock.t
+        if rescue_start is not None and ctl.phase == PHASE_STALLED and bail_time is None:
+            bail_time = clock.t - rescue_start
         clock.t += 10
-    assert saw_recovering, "Expected low-temp falling back-off"
+    assert rescue_start is not None, "Expected low-temp falling back-off"
+    assert bail_time is not None and bail_time >= ctl.recovery_time - 10, (
+        f"Low-temp recovery bailed out early at {bail_time}s (expected full {ctl.recovery_time}s)"
+    )
     assert ctl.phase == PHASE_STALLED and ctl.low_rescues == 1 and ctl.rescues == 1
     assert ctl.position >= pos_before, "Failed back-off must restore pre-backoff vent position"
 
-    # 4. Manual rescue opening (>= 0.15) while stalled exits stalled -> regulate; closing stays stalled
+    # 4. Manual rescue opening (>= 0.15) while stalled enters recovering (holding manual position,
+    #    immune to stale negative trend); second opening stays recovering; closing stays stalled
     ctl.position = 0.85
     ctl.adjust(0.90)  # manual close while stalled stays stalled
     assert ctl.phase == PHASE_STALLED
     ctl.adjust(0.80)  # tiny open (0.10 < 0.15) stays stalled
     assert ctl.phase == PHASE_STALLED
-    ctl.adjust(0.40)  # substantial rescue opening (0.40 >= 0.15) resumes regulate
-    assert ctl.phase == PHASE_REGULATE and ctl.stall_low is None
+    rescues_before = ctl.rescues
+    ctl.adjust(0.55)  # substantial rescue opening (0.25 >= 0.15) enters recovering
+    assert ctl.phase == PHASE_RECOVERING and ctl.stall_low is None
+    assert ctl.rescues == rescues_before and ctl.pre_backoff_position is None
+    # Simulate 2+ min of stale negative trend / brief dip before turning up (31 Dec 23:32 case):
+    # must NOT re-stall while turning around, and a second manual opening keeps recovering
+    for _ in range(10):
+        t_val -= 0.15
+        ctl.update_temperature(t_val)
+        clock.t += 10
+    assert ctl.phase == PHASE_RECOVERING, f"Re-stalled during manual rescue dip: {ctl.phase}"
+    ctl.adjust(0.45)  # second opening move keeps recovering
+    assert ctl.phase == PHASE_RECOVERING and ctl.pre_backoff_position is None
+    for _ in range(30):
+        t_val += 4.0 / 6.0
+        ctl.update_temperature(t_val)
+        clock.t += 10
+        if ctl.phase == PHASE_REGULATE:
+            break
+    assert ctl.phase == PHASE_REGULATE and abs(ctl.position - 0.45) < 0.05
+
+    # 4b. Stale negative 300s trend with positive 120s slope must NOT trigger stall in regulate
+    clock = Clock(0.0)
+    ctl = TemperatureTargetFunction(target=300, time_range=2700, time_func=clock, regulate="adaptive")
+    ctl.start(0.0)
+    for _ in range(90):  # 15m continuous climb 120 -> 230C (past low_backoff_temp)
+        ctl.update_temperature(120.0 + 110.0 * (clock.t / (15 * 60)))
+        clock.t += 10
+    assert ctl.phase == PHASE_REGULATE and ctl.peak_temp >= 210.0
+    # Drop until confirm_timer reaches ~60s, then turn sharply back up: 120s slope
+    # turns positive while 300s trend still lags < -0.5/min, resetting confirm_timer cleanly
+    t_val = 230.0
+    while ctl.confirm_timer < 60 and clock.t < 2000:
+        t_val -= 0.5  # -3 C/min
+        ctl.update_temperature(t_val)
+        clock.t += 10
+    assert ctl.phase == PHASE_REGULATE and ctl.confirm_timer >= 60
+    saw_stale_trend_with_pos_slope = False
+    for _ in range(18):  # 3m rebound at +6 C/min
+        t_val += 1.0
+        ctl.update_temperature(t_val)
+        if ctl.trend * 60 < -ctl.plateau_slope and ctl.slope >= 0:
+            saw_stale_trend_with_pos_slope = True
+            assert ctl.confirm_timer == 0.0
+        clock.t += 10
+    assert saw_stale_trend_with_pos_slope, "Test should exercise negative trend with positive slope"
+    assert ctl.phase == PHASE_REGULATE, f"Stale 300s trend falsely stalled turning fire: {ctl.phase}"
 
     # 5. State persistence & backwards-compatible restore defaults for new fields
     clock = Clock(0.0)
