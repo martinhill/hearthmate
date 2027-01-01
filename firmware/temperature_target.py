@@ -336,13 +336,14 @@ class TemperatureTargetFunction(VentFunctionABC):
             self.start(new_position)
             return
         old_position = self.position
+        now = self.time_func()
         if new_position > self.position:
-            self._log_close(self.time_func(), self.position)
+            self._log_close(now, self.position)
             # After the fire came near the target, closing by hand says it's burning down: a
             # decline is the coal stage, not starvation (on 24 Oct 2026 a back-off was about to
             # undo the close)
             if new_position - self.position >= 0.05 and not self.peaked_near_target:
-                self.big_close_time = self.time_func()
+                self.big_close_time = now
         self.position = new_position
         self.pi_position = new_position
         self._rebase(new_position)
@@ -351,14 +352,28 @@ class TemperatureTargetFunction(VentFunctionABC):
         self.plateau_timer = 0.0
         self.ignition_fast_timer = 0.0
         if self.phase == PHASE_RECOVERING:
-            self.phase = PHASE_REGULATE
+            if new_position < old_position:
+                # Opening further during recovery: keep waiting with a fresh window and don't
+                # undo the user's manual position if recovery times out
+                self.rescue_time = now
+                self.rescue_temp = self.filtered_temp
+                self.pre_backoff_position = None
+                self.plateau_recovery = False
+            else:
+                self.phase = PHASE_REGULATE
+                self.pre_backoff_position = None
+                self.plateau_recovery = False
+                self.rescue_temp = None
+        elif self.phase == PHASE_STALLED and old_position - new_position >= MANUAL_RESCUE_OPEN:
+            # Substantial manual opening during a stall is a manual rescue: wait in recovering
+            # (without consuming rescues or restoring pre_backoff_position on timeout) so stale
+            # trailing trend and stove dead time can't immediately re-stall it
+            self.phase = PHASE_RECOVERING
+            self.rescue_time = now
+            self.rescue_temp = self.filtered_temp
             self.pre_backoff_position = None
             self.plateau_recovery = False
-            self.rescue_temp = None
-        elif self.phase == PHASE_STALLED and old_position - new_position >= MANUAL_RESCUE_OPEN:
-            # Substantial manual opening during a stall is a manual rescue: resume regulating
-            # instead of immediately re-closing at the linear stalled rate
-            self.phase = PHASE_REGULATE
+            self.recover_phase = PHASE_REGULATE
             self.stall_low = None
         self._log_event("manual move %.3f -> %.3f" % (old_position, new_position))
 
@@ -743,7 +758,7 @@ class TemperatureTargetFunction(VentFunctionABC):
                 return
             if self.close_log:
                 # Sagging after a manual close: starved, not a weak load
-                if self._confirmed(below and falling, dt):
+                if self._confirmed(below and falling and self.slope < 0, dt):
                     self._back_off(now, elapsed)
             elif self._confirmed(below and not rising and elapsed >= self.stall_min_time, dt):
                 self._set_phase(PHASE_STALLED, elapsed, "logs haven't caught")
@@ -779,10 +794,10 @@ class TemperatureTargetFunction(VentFunctionABC):
 
             if self.close_log:
                 # Falling soon after a closing step: starved by the closing
-                if self._confirmed(below and falling, dt):
+                if self._confirmed(below and falling and self.slope < 0, dt):
                     self._back_off(now, elapsed)
                     return
-            elif self._confirmed(below and falling, dt):
+            elif self._confirmed(below and falling and self.slope < 0, dt):
                 # Peaked and falling with no closing step to blame: burned down, or never got
                 # near the target (a slow climber stays here until it peaks)
                 if self.peaked_near_target:
@@ -795,8 +810,16 @@ class TemperatureTargetFunction(VentFunctionABC):
 
         if self.phase == PHASE_RECOVERING:
             recovery_elapsed = now - self.rescue_time
+            low_temp = (
+                self.low_backoff_temp > 0
+                and self.peak_temp is not None
+                and self.peak_temp < self.low_backoff_temp
+            )
+            # Early 5-min bailout is for hot fuel-exhausted loads; give cool (< low_backoff_temp)
+            # loads the full recovery_time so slow-catching logs have time to turn around
             still_falling = (
-                recovery_elapsed >= self.recovery_time / 2
+                not low_temp
+                and recovery_elapsed >= self.recovery_time / 2
                 and falling
                 and self.slope * 60 < -self.plateau_slope
             )
@@ -937,7 +960,8 @@ class TemperatureTargetFunction(VentFunctionABC):
         recent_big_close = (
             self.big_close_time is not None and now - self.big_close_time <= self.stall_window
         )
-        if self._confirmed(below and falling, dt):
+        # Gate decline confirmation on slope < 0 so a turning fire isn't tripped by stale 300s trend
+        if self._confirmed(below and falling and self.slope < 0, dt):
             if recent_big_close:
                 self._back_off(now, elapsed)
             elif self._can_low_backoff():
@@ -1013,7 +1037,7 @@ class TemperatureTargetFunction(VentFunctionABC):
         backoff_eligible = recent_big_close or (
             bool(self.close_log) and not self.peaked_near_target
         )
-        if self._confirmed(below and falling, dt):
+        if self._confirmed(below and falling and self.slope < 0, dt):
             if backoff_eligible:
                 self._back_off(now, elapsed)
             elif self.peaked_near_target:
